@@ -14,6 +14,7 @@ pub mod utils;
 
 pub use clock::PlayClock;
 pub use mixer::{ClearSignal, GainChange, LevelsChange, MixCommand, Mixer, MixerHandle, SendChange, Voices};
+use mixer::QueueSpace;
 pub use scheduler::{Aligner, Scheduler};
 pub use types::{OutputType, SampleRate, SampleType};
 pub use utils::{
@@ -468,6 +469,7 @@ impl<S: SampleType> OutputClass<S> {
             Arc::clone(&self.commands),
             self.mixer.voices(),
             self.clock.clone(),
+            self.mixer.space(),
             self.channels,
             self.sample_rate as u32,
         )

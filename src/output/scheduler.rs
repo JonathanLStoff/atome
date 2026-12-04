@@ -8,13 +8,16 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::{Error, ErrorKind};
-use ringbuf::traits::Producer;
+use ringbuf::traits::{Observer, Producer};
 use ringbuf::HeapProd;
 
-use super::{resample_into, GainChange, LevelsChange, MixCommand, SendChange, OutputClass, PlayClock, SampleType, Voices};
+use super::{
+    resample_into, GainChange, LevelsChange, MixCommand, OutputClass, PlayClock, QueueSpace,
+    SampleType, SendChange, Voices,
+};
 
 /// Voice ids are unique in the process, so two schedulers never share one.
 static NEXT_VOICE: AtomicU64 = AtomicU64::new(1);
@@ -24,6 +27,7 @@ pub struct Scheduler<S: SampleType> {
     commands: Arc<Mutex<HeapProd<MixCommand<S>>>>,
     voices: Arc<Voices>,
     clock: PlayClock,
+    space: Arc<QueueSpace>,
     channels: u16,
     sample_rate: u32,
 }
@@ -34,6 +38,7 @@ impl<S: SampleType> Clone for Scheduler<S> {
             commands: Arc::clone(&self.commands),
             voices: Arc::clone(&self.voices),
             clock: self.clock.clone(),
+            space: Arc::clone(&self.space),
             channels: self.channels,
             sample_rate: self.sample_rate,
         }
@@ -45,6 +50,7 @@ impl<S: SampleType> Scheduler<S> {
         commands: Arc<Mutex<HeapProd<MixCommand<S>>>>,
         voices: Arc<Voices>,
         clock: PlayClock,
+        space: Arc<QueueSpace>,
         channels: u16,
         sample_rate: u32,
     ) -> Self {
@@ -52,6 +58,7 @@ impl<S: SampleType> Scheduler<S> {
             commands,
             voices,
             clock,
+            space,
             channels,
             sample_rate,
         }
@@ -85,6 +92,79 @@ impl<S: SampleType> Scheduler<S> {
             })?;
 
         Ok(index + samples.len())
+    }
+
+    /// Waits up to `timeout` for space in the mixer's command queue, returning
+    /// `true` once a slot is available. Returns `false` if `timeout` elapses
+    /// while the queue stays full or if the mixer has stopped.
+    pub fn wait_for_space(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let (seq, closed) = self.space.snapshot();
+            if closed {
+                return false;
+            }
+            if !self
+                .commands
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_full()
+            {
+                return true;
+            }
+            if timeout.is_zero() || !self.space.wait(seq, deadline) {
+                let (_, closed) = self.space.snapshot();
+                return !closed
+                    && !self
+                        .commands
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_full();
+            }
+        }
+    }
+
+    /// Like [`schedule`](Self::schedule), waiting up to `timeout` for space in
+    /// the mixer's command queue instead of failing at once when full.
+    ///
+    /// Fails with [`ErrorKind::ResourceExhausted`] if `timeout` elapses with
+    /// the queue still full, or [`ErrorKind::Other`] if the mixer has stopped.
+    pub fn schedule_wait(
+        &self,
+        samples: &[S],
+        index: usize,
+        voice: Option<u64>,
+        timeout: Duration,
+    ) -> Result<usize, Error> {
+        let mut command = MixCommand {
+            index,
+            samples: samples.to_vec(),
+            voice,
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            let (seq, closed) = self.space.snapshot();
+            if closed {
+                return Err(Error::with_message(ErrorKind::Other, "mixer has stopped"));
+            }
+            match self
+                .commands
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .try_push(command)
+            {
+                Ok(()) => return Ok(index + samples.len()),
+                Err(returned) => command = returned,
+            }
+            if timeout.is_zero() || !self.space.wait(seq, deadline) {
+                let (_, closed) = self.space.snapshot();
+                return Err(if closed {
+                    Error::with_message(ErrorKind::Other, "mixer has stopped")
+                } else {
+                    Error::with_message(ErrorKind::ResourceExhausted, "mixer command queue is full")
+                });
+            }
+        }
     }
 
     /// Takes back everything `voice` scheduled that has not yet reached the

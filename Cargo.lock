@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "atome"
-version = "0.8.20"
+version = "0.8.21"
 dependencies = [
  "atomic-queue",
  "block2",

@@ -28,9 +28,9 @@ use ringbuf::traits::{Consumer, Observer, Producer};
 use ringbuf::{HeapCons, HeapProd};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long the mixer sleeps when a pass finds nothing to do, at the least.
 const IDLE_POLL: Duration = Duration::from_micros(500);
@@ -370,6 +370,58 @@ pub struct Mixer<S: SampleType> {
     aux_mix: Vec<S>,
     /// How long a pass with nothing to do sleeps ([`idle_sleep`](Self::idle_sleep)).
     idle: Duration,
+    /// Notifies [`Scheduler::schedule_wait`] / [`Scheduler::wait_for_space`] when commands drain.
+    space: Arc<QueueSpace>,
+}
+
+/// Notifies producers waiting on a full mixer command queue when the mixer
+/// drains commands or stops.
+#[derive(Debug, Default)]
+pub(crate) struct QueueSpace {
+    state: Mutex<(u64, bool)>,
+    available: Condvar,
+}
+
+impl QueueSpace {
+    pub(crate) fn notify(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.0 = state.0.wrapping_add(1);
+        self.available.notify_all();
+    }
+
+    pub(crate) fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.1 = true;
+        state.0 = state.0.wrapping_add(1);
+        self.available.notify_all();
+    }
+
+    pub(crate) fn snapshot(&self) -> (u64, bool) {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn wait(&self, since: u64, deadline: Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if state.1 {
+                return false;
+            }
+            if state.0 != since {
+                return true;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next, result) = self
+                .available
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = next;
+            if result.timed_out() && state.0 == since && !state.1 {
+                return false;
+            }
+        }
+    }
 }
 
 impl<S: SampleType> Mixer<S> {
@@ -394,6 +446,7 @@ impl<S: SampleType> Mixer<S> {
             buses: HashMap::new(),
             aux: HashMap::new(),
             aux_mix: Vec::new(),
+            space: Arc::new(QueueSpace::default()),
         }
     }
 
@@ -417,13 +470,21 @@ impl<S: SampleType> Mixer<S> {
         Arc::clone(&self.clear)
     }
 
+    pub(crate) fn space(&self) -> Arc<QueueSpace> {
+        Arc::clone(&self.space)
+    }
+
     /// Drops every command still queued and every sample still being assembled.
     ///
     /// The cursor is left where it is: it is an absolute position in the stream,
     /// not a count of what got played, so commands scheduled for indexes behind
     /// it are still late after a stop.
     fn clear_pending(&mut self) {
+        let had_commands = !self.commands.is_empty();
         self.commands.clear();
+        if had_commands {
+            self.space.notify();
+        }
         self.mix.clear();
         self.voices.clear();
         self.sends.clear();
@@ -774,9 +835,14 @@ impl<S: SampleType> Mixer<S> {
             worked = true;
         }
 
+        let mut popped = false;
         while let Some(command) = self.commands.try_pop() {
             self.apply(command);
+            popped = true;
             worked = true;
+        }
+        if popped {
+            self.space.notify();
         }
         self.flush() > 0 || worked
     }
@@ -790,6 +856,7 @@ impl<S: SampleType> Mixer<S> {
             }
             self.passes.fetch_add(1, Ordering::Relaxed);
         }
+        self.space.close();
     }
 
     /// Where the output effect is kept ([`MixerHandle::set_master`]).
@@ -819,6 +886,12 @@ impl<S: SampleType> Mixer<S> {
     }
 }
 
+impl<S: SampleType> Drop for Mixer<S> {
+    fn drop(&mut self) {
+        self.space.close();
+    }
+}
+
 /// Owns the mixer thread and stops it when dropped.
 pub struct MixerHandle {
     running: Arc<AtomicBool>,
@@ -826,6 +899,7 @@ pub struct MixerHandle {
     voices: Arc<Voices>,
     passes: Arc<AtomicU64>,
     master: Arc<Mutex<Option<(crate::plugins::Plugin, u16)>>>,
+    space: Arc<QueueSpace>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -838,6 +912,7 @@ impl MixerHandle {
         let voices = mixer.voices();
         let passes = mixer.passes();
         let master = mixer.master();
+        let space = mixer.space();
 
         let thread = thread::Builder::new()
             .name("atome_mixer".to_string())
@@ -850,6 +925,7 @@ impl MixerHandle {
             voices,
             passes,
             master,
+            space,
             thread: Some(thread),
         }
     }
@@ -895,11 +971,16 @@ impl MixerHandle {
     pub fn voices(&self) -> Arc<Voices> {
         Arc::clone(&self.voices)
     }
+
+    pub(crate) fn space(&self) -> Arc<QueueSpace> {
+        Arc::clone(&self.space)
+    }
 }
 
 impl Drop for MixerHandle {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
+        self.space.close();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

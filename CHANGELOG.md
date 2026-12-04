@@ -8,6 +8,15 @@ underneath it, so **Done** always holds exactly what is unreleased.
 
 **Done**
 
+## Release 0.8.21
+
+- **A producer can wait for room in the mixer's command queue** (`Scheduler::wait_for_space`,
+  `Scheduler::schedule_wait`). The mixer signals a condvar each time it drains commands and
+  closes it when it stops, so a feeder no longer sleeps and retries while `schedule` returns
+  `Err` on a full queue.
+- **Embedded cover art without decoding audio** (`import::cover_art`, `import::cover_art_reader`,
+  `CoverArt { data, mime }`), front cover first. Turns on symphonia's `id3v2` reader.
+
 ## Release 0.8.20
 
 - **Aux sends: a voice's channels copied onto other channels of the same output,

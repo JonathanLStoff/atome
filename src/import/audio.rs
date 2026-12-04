@@ -69,7 +69,7 @@ use std::path::Path;
 use crate::output::SampleType;
 
 #[cfg_attr(feature = "import", allow(unused_imports))]
-use super::{feature_required, no_decoder, AudioStream, Decoded, Encoding};
+use super::{feature_required, no_decoder, AudioStream, CoverArt, Decoded, Encoding};
 
 #[cfg(feature = "import")]
 mod backend {
@@ -94,11 +94,11 @@ mod backend {
     use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
     use symphonia::core::units::{Time, TimeBase};
     use symphonia::core::io::{MediaSource, MediaSourceStream};
-    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::meta::{MetadataOptions, StandardVisualKey, Visual};
 
     use crate::output::SampleType;
 
-    use crate::import::{AudioStream, Decoded, Samples};
+    use crate::import::{AudioStream, CoverArt, Decoded, Samples};
 
     /// Decoders available to every stream this module opens.
     ///
@@ -242,20 +242,81 @@ mod backend {
         bits: Option<u32>,
     }
 
-    /// Probes `path`, picks its audio track, and builds a decoder for it.
-    ///
-    /// Shared by the streaming and the one-shot paths so there is one place
-    /// that decides which track plays and what it is.
-    fn open_parts(path: &Path) -> Result<Opened, Error> {
-        let file = File::open(path).map_err(|error| {
+    /// Probes `path` for embedded cover art (front cover first, otherwise the
+    /// first visual found across all metadata revisions and tracks).
+    pub(super) fn cover_art(path: &Path) -> Result<Option<CoverArt>, Error> {
+        let file = open_file(path)?;
+        probe_cover_art(Box::new(file), path)
+    }
+
+    /// [`cover_art`] on a seekable reader; `name` is what errors call it.
+    pub(super) fn cover_art_reader(
+        reader: Box<dyn super::super::ReadSeek>,
+        name: &str,
+    ) -> Result<Option<CoverArt>, Error> {
+        probe_cover_art(Box::new(Seekable(reader)), Path::new(name))
+    }
+
+    fn probe_cover_art(source: Box<dyn MediaSource>, path: &Path) -> Result<Option<CoverArt>, Error> {
+        let source = MediaSourceStream::new(source, Default::default());
+        let mut format = symphonia::default::get_probe()
+            .probe(
+                &Hint::new(),
+                source,
+                FormatOptions::default(),
+                MetadataOptions::default(),
+            )
+            .map_err(|error| decode_failed(path, "container", error))?;
+
+        let mut fallback: Option<Visual> = None;
+        let mut metadata = format.metadata();
+        loop {
+            if let Some(revision) = metadata.current() {
+                let visuals = revision.media.visuals.iter().chain(
+                    revision
+                        .per_track
+                        .iter()
+                        .flat_map(|track| track.metadata.visuals.iter()),
+                );
+                for visual in visuals {
+                    if visual.usage == Some(StandardVisualKey::FrontCover) {
+                        return Ok(Some(CoverArt {
+                            data: visual.data.to_vec(),
+                            mime: visual.media_type.clone(),
+                        }));
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(visual.clone());
+                    }
+                }
+            }
+            if metadata.pop().is_none() {
+                break;
+            }
+        }
+
+        Ok(fallback.map(|visual| CoverArt {
+            data: visual.data.to_vec(),
+            mime: visual.media_type,
+        }))
+    }
+
+    fn open_file(path: &Path) -> Result<File, Error> {
+        File::open(path).map_err(|error| {
             let kind = match error.kind() {
                 std::io::ErrorKind::PermissionDenied => ErrorKind::PermissionDenied,
                 _ => ErrorKind::Other,
             };
             Error::with_message(kind, format!("could not read {}: {error}", path.display()))
-        })?;
+        })
+    }
 
-        open_source(Box::new(file), path)
+    /// Probes `path`, picks its audio track, and builds a decoder for it.
+    ///
+    /// Shared by the streaming and the one-shot paths so there is one place
+    /// that decides which track plays and what it is.
+    fn open_parts(path: &Path) -> Result<Opened, Error> {
+        open_source(Box::new(open_file(path)?), path)
     }
 
     /// [`open_parts`] on a source already open: a file, or any reader.
@@ -1066,6 +1127,37 @@ pub(super) fn read_reader<S: SampleType>(
     {
         let _ = (reader, name);
         Err(feature_required("decoding from a reader", "import"))
+    }
+}
+
+/// Extracts embedded cover art from `path`. See [`super::cover_art`].
+pub(super) fn cover_art(path: &Path) -> Result<Option<CoverArt>, Error> {
+    #[cfg(feature = "import")]
+    {
+        backend::cover_art(path)
+    }
+
+    #[cfg(not(feature = "import"))]
+    {
+        let _ = path;
+        Err(feature_required("reading cover art", "import"))
+    }
+}
+
+/// Extracts embedded cover art from `reader`. See [`super::cover_art_reader`].
+pub(super) fn cover_art_reader(
+    reader: Box<dyn super::ReadSeek>,
+    name: &str,
+) -> Result<Option<CoverArt>, Error> {
+    #[cfg(feature = "import")]
+    {
+        backend::cover_art_reader(reader, name)
+    }
+
+    #[cfg(not(feature = "import"))]
+    {
+        let _ = (reader, name);
+        Err(feature_required("reading cover art", "import"))
     }
 }
 

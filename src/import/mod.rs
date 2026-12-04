@@ -284,6 +284,15 @@ pub struct Decoded {
     pub channels: u16,
 }
 
+/// Embedded cover art extracted from an audio file's metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoverArt {
+    /// Raw encoded image bytes (JPEG, PNG, etc.).
+    pub data: Vec<u8>,
+    /// Media type (MIME) declared in the tag, if known.
+    pub mime: Option<String>,
+}
+
 impl Decoded {
     /// The format the file's samples are in.
     pub fn sample_format(&self) -> SampleFormat {
@@ -467,6 +476,18 @@ pub fn stream_reader<S: SampleType>(
     name: &str,
 ) -> Result<Box<dyn AudioStream<S>>, Error> {
     audio::read_reader(reader, name)
+}
+
+/// Extracts embedded cover art (preferring a front cover) from `path`, without
+/// decoding any audio. Returns `Ok(None)` when the file carries no picture.
+pub fn cover_art(path: &Path) -> Result<Option<CoverArt>, Error> {
+    audio::cover_art(path)
+}
+
+/// [`cover_art`] from any seekable byte source; `name` is only what errors
+/// call it.
+pub fn cover_art_reader(reader: Box<dyn ReadSeek>, name: &str) -> Result<Option<CoverArt>, Error> {
+    audio::cover_art_reader(reader, name)
 }
 
 /// Opens `path` as `encoding` for streaming, skipping identification.
