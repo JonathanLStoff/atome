@@ -1,6 +1,6 @@
 [package]
 name = "atome" # Must be unique across all of crates.io
-version = "0.8.22"
+version = "0.8.23"
 edition = "2021"
 authors = ["Jonathan Stoff <JonathanLStoff@gmail.com>"]
 
@@ -38,6 +38,8 @@ truce-rack-core = { version = "1.1.5", optional = true, default-features = false
 # `plugins::vst3_host` (with its fixes), so these are its own dependencies.
 vst3 = { version = "0.3", optional = true }
 libloading = { version = "0.8", optional = true }
+# CLAP hosting, all platforms (`plugins::instance::open_clap`).
+clap-sys = { version = "0.6", optional = true }
 # Reads a VST3 bundle's `moduleinfo.json` (vendor, sub-categories) without loading it.
 serde_json = { version = "1", optional = true }
 
@@ -170,6 +172,9 @@ vst = []
 # Steinberg VST 3 plugin hosting, via `truce-rack-vst3`.
 vst3 = ["dep:vst3", "dep:libloading", "dep:truce-rack-core", "dep:serde_json", "dep:core-foundation", "dep:core-foundation-sys"]
 
+# CLAP plugin hosting through `plugins::instance`, on Windows, macOS and Linux.
+clap = ["dep:clap-sys", "dep:libloading", "dep:truce-rack-core"]
+
 # Apple Audio Unit v2 hosting, through the in-tree copy of `truce-rack-au`
 # (`plugins::au_host`). macOS/iOS only — on any other target the dependencies
 # are not declared and the module is not compiled. The editor is macOS's alone.
@@ -199,7 +204,7 @@ au3 = [
 ]
 
 # Convenience: every plugin format at once.
-plugins = ["vst", "vst3", "au", "au3"]
+plugins = ["vst", "vst3", "clap", "au", "au3"]
 
 # --- Audio import ---
 # Reading audio in from a file. Split by what a build has to link against, not

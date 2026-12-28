@@ -196,36 +196,86 @@ fn scan_bundle_into(bundle: &Path, out: &mut Vec<PluginInfo>) -> Result<()> {
     let module = unsafe { LoadedModule::open(bundle) }?;
     let factory = module.factory()?;
     let count = unsafe { factory.countClasses() };
-    let mut info = empty_pclass_info();
-    for idx in 0..count {
-        if unsafe { factory.getClassInfo(idx, &raw mut info) } != kResultOk {
+    for class in (0..count).filter_map(|index| class_info(&factory, index)) {
+        if class.category != "Audio Module Class" {
             continue;
         }
-        let category = char8_array_to_string(&info.category);
-        if category != "Audio Module Class" {
-            continue;
-        }
-        let name = char8_array_to_string(&info.name);
-        // atome: an instrument says so in its sub-categories (IPluginFactory2), e.g. "Instrument|Synth".
-        let instrument = factory.cast::<vst3::Steinberg::IPluginFactory2>().is_some_and(|factory2| {
-            use vst3::Steinberg::IPluginFactory2Trait;
-            let mut info2: vst3::Steinberg::PClassInfo2 = unsafe { std::mem::zeroed() };
-            (unsafe { factory2.getClassInfo2(idx, &raw mut info2) }) == kResultOk
-                && char8_array_to_string(&info2.subCategories).split('|').any(|sub| sub == "Instrument")
-        });
+        // atome: an instrument says so in its sub-categories, e.g. "Instrument|Synth".
+        let category = if class.is_instrument() { PluginCategory::Instrument } else { PluginCategory::Effect };
         out.push(PluginInfo {
-            name,
+            name: class.name,
             vendor: String::new(),
             version: 0,
-            category: if instrument { PluginCategory::Instrument } else { PluginCategory::Effect },
+            category,
             path: bundle.to_path_buf(),
-            unique_id: tuid_to_hex(&info.cid),
+            unique_id: tuid_to_hex(&class.cid),
             format: FORMAT,
             has_editor: false,
             accepts_midi: false,
         });
     }
     Ok(())
+}
+
+/// What a factory says about one of its classes.
+pub(super) struct ClassInfo {
+    pub(super) cid: TUID,
+    pub(super) category: String,
+    pub(super) name: String,
+    pub(super) sub_categories: String,
+    pub(super) vendor: String,
+    pub(super) version: String,
+}
+
+impl ClassInfo {
+    pub(super) fn is_instrument(&self) -> bool {
+        self.sub_categories.split('|').any(|word| word == "Instrument")
+    }
+}
+
+/// Asks the newest interface of the factory first: a class can have only a Unicode name.
+pub(super) fn class_info(factory: &ComPtr<IPluginFactory>, index: i32) -> Option<ClassInfo> {
+    use vst3::Steinberg::{IPluginFactory2, IPluginFactory2Trait, IPluginFactory3, IPluginFactory3Trait};
+    if let Some(factory) = factory.cast::<IPluginFactory3>() {
+        let mut info: vst3::Steinberg::PClassInfoW = unsafe { std::mem::zeroed() };
+        if unsafe { factory.getClassInfoUnicode(index, &raw mut info) } == kResultOk {
+            return Some(ClassInfo {
+                cid: info.cid,
+                category: char8_array_to_string(&info.category),
+                name: string16_to_string(&info.name),
+                sub_categories: char8_array_to_string(&info.subCategories),
+                vendor: string16_to_string(&info.vendor),
+                version: string16_to_string(&info.version),
+            });
+        }
+    }
+    if let Some(factory) = factory.cast::<IPluginFactory2>() {
+        let mut info: vst3::Steinberg::PClassInfo2 = unsafe { std::mem::zeroed() };
+        if unsafe { factory.getClassInfo2(index, &raw mut info) } == kResultOk {
+            return Some(ClassInfo {
+                cid: info.cid,
+                category: char8_array_to_string(&info.category),
+                name: char8_array_to_string(&info.name),
+                sub_categories: char8_array_to_string(&info.subCategories),
+                vendor: char8_array_to_string(&info.vendor),
+                version: char8_array_to_string(&info.version),
+            });
+        }
+    }
+    let mut info = empty_pclass_info();
+    (unsafe { factory.getClassInfo(index, &raw mut info) } == kResultOk).then(|| ClassInfo {
+        cid: info.cid,
+        category: char8_array_to_string(&info.category),
+        name: char8_array_to_string(&info.name),
+        sub_categories: String::new(),
+        vendor: String::new(),
+        version: String::new(),
+    })
+}
+
+fn string16_to_string(text: &[u16]) -> String {
+    let end = text.iter().position(|unit| *unit == 0).unwrap_or(text.len());
+    String::from_utf16_lossy(&text[..end])
 }
 
 fn empty_pclass_info() -> PClassInfo {
@@ -238,7 +288,7 @@ fn empty_pclass_info() -> PClassInfo {
 }
 
 #[allow(clippy::cast_sign_loss)]
-fn char8_array_to_string(array: &[i8]) -> String {
+pub(super) fn char8_array_to_string(array: &[i8]) -> String {
     // VST3 char8 is signed on Apple, unsigned elsewhere; the cast
     // preserves bit pattern.
     let bytes: Vec<u8> = array
@@ -250,7 +300,7 @@ fn char8_array_to_string(array: &[i8]) -> String {
 }
 
 #[allow(clippy::cast_sign_loss)]
-fn tuid_to_hex(cid: &[i8; 16]) -> String {
+pub(super) fn tuid_to_hex(cid: &[i8; 16]) -> String {
     use std::fmt::Write;
     let mut s = String::with_capacity(32);
     for &b in cid {
@@ -260,7 +310,7 @@ fn tuid_to_hex(cid: &[i8; 16]) -> String {
 }
 
 #[allow(clippy::cast_possible_wrap)]
-fn hex_to_tuid(hex: &str) -> Option<TUID> {
+pub(super) fn hex_to_tuid(hex: &str) -> Option<TUID> {
     if hex.len() != 32 {
         return None;
     }
@@ -439,7 +489,7 @@ fn bundle_binary_path(bundle: &Path) -> PathBuf {
 /// underlying file is a plain dynamic library; `libloading` is
 /// enough.
 #[cfg(not(target_os = "macos"))]
-struct LoadedModule {
+pub(super) struct LoadedModule {
     library: libloading::Library,
     /// atome: `InitDll` ran and returned true, so `ExitDll` runs on drop (Windows).
     entered: bool,
@@ -460,14 +510,14 @@ impl Drop for LoadedModule {
 }
 
 #[cfg(target_os = "macos")]
-struct LoadedModule {
+pub(super) struct LoadedModule {
     bundle: mac::MacBundle,
     entered: bool,
 }
 
 #[cfg(not(target_os = "macos"))]
 impl LoadedModule {
-    unsafe fn open(bundle: &Path) -> Result<Self> {
+    pub(super) unsafe fn open(bundle: &Path) -> Result<Self> {
         let binary = bundle_binary_path(bundle);
         let library =
             unsafe { libloading::Library::new(&binary) }.map_err(|e| Error::LoadFailed {
@@ -485,7 +535,7 @@ impl LoadedModule {
         Ok(Self { library, entered })
     }
 
-    fn factory(&self) -> Result<ComPtr<IPluginFactory>> {
+    pub(super) fn factory(&self) -> Result<ComPtr<IPluginFactory>> {
         let get_factory: libloading::Symbol<'_, unsafe extern "C" fn() -> *mut IPluginFactory> =
             unsafe { self.library.get(GET_FACTORY_SYMBOL) }.map_err(|e| Error::LoadFailed {
                 path: PathBuf::new(),
@@ -504,7 +554,7 @@ impl LoadedModule {
 
 #[cfg(target_os = "macos")]
 impl LoadedModule {
-    unsafe fn open(bundle: &Path) -> Result<Self> {
+    pub(super) unsafe fn open(bundle: &Path) -> Result<Self> {
         let mac_bundle = mac::MacBundle::open(bundle)?;
 
         // VST3 macOS spec: bundleEntry takes the CFBundleRef the
@@ -530,7 +580,7 @@ impl LoadedModule {
         })
     }
 
-    fn factory(&self) -> Result<ComPtr<IPluginFactory>> {
+    pub(super) fn factory(&self) -> Result<ComPtr<IPluginFactory>> {
         let raw = unsafe {
             self.bundle
                 .function_ptr(GET_FACTORY_SYMBOL)
@@ -754,7 +804,7 @@ impl Vst3Plugin {
 
 /// Call `IEditController::createView("editor")` and wrap the raw
 /// pointer. Returns `None` when the plugin has no editor.
-unsafe fn create_editor_view(controller: &ComPtr<IEditController>) -> Option<ComPtr<IPlugView>> {
+pub(super) unsafe fn create_editor_view(controller: &ComPtr<IEditController>) -> Option<ComPtr<IPlugView>> {
     let raw = unsafe { controller.createView(ViewType::kEditor) };
     if raw.is_null() {
         return None;
@@ -762,7 +812,7 @@ unsafe fn create_editor_view(controller: &ComPtr<IEditController>) -> Option<Com
     unsafe { ComPtr::<IPlugView>::from_raw(raw) }
 }
 
-fn platform_type_for_handle(
+pub(super) fn platform_type_for_handle(
     handle: truce_rack_core::editor::WindowHandle,
 ) -> (*const i8, *mut std::ffi::c_void) {
     use truce_rack_core::editor::WindowHandle;
@@ -776,7 +826,7 @@ fn platform_type_for_handle(
 /// Run `factory.createInstance` for `I` and wrap the result as a
 /// `ComPtr<I>`. The factory call uses the interface's `IID`
 /// directly so the plugin returns the correct `*mut c_void`.
-unsafe fn create_instance<I>(factory: &ComPtr<IPluginFactory>, cid: &TUID) -> Option<ComPtr<I>>
+pub(super) unsafe fn create_instance<I>(factory: &ComPtr<IPluginFactory>, cid: &TUID) -> Option<ComPtr<I>>
 where
     I: vst3::Interface,
 {
@@ -1118,7 +1168,7 @@ impl truce_rack_core::editor::PluginEditor for Vst3Plugin {
     }
 }
 
-fn empty_parameter_info() -> Vst3ParameterInfo {
+pub(super) fn empty_parameter_info() -> Vst3ParameterInfo {
     Vst3ParameterInfo {
         id: 0,
         title: [0; 128],
@@ -1166,7 +1216,7 @@ fn vst3_param_info_to_rack(info: &Vst3ParameterInfo) -> ParameterInfo {
 
 /// VST3 `String128` is `[char16; 128]` (UTF-16). Walk the slice
 /// until the first NUL and decode to UTF-8.
-fn string128_to_string(buf: &[u16; 128]) -> String {
+pub(super) fn string128_to_string(buf: &[u16; 128]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
 }
@@ -1479,9 +1529,19 @@ impl IEventListTrait for EventList3 {
 /// writes through `read`/`write`; the host inspects
 /// `data` / `position` after the call.
 #[derive(Default)]
-struct MemoryStream {
+pub(super) struct MemoryStream {
     data: std::cell::RefCell<Vec<u8>>,
     position: std::cell::Cell<usize>,
+}
+
+impl MemoryStream {
+    pub(super) fn new(bytes: &[u8]) -> Self {
+        Self { data: std::cell::RefCell::new(bytes.to_vec()), position: std::cell::Cell::new(0) }
+    }
+
+    pub(super) fn bytes(&self) -> Vec<u8> {
+        self.data.borrow().clone()
+    }
 }
 
 impl Class for MemoryStream {
@@ -1634,24 +1694,28 @@ impl IHostApplicationTrait for Host {
         kResultOk
     }
 
-    // The messages a plugin's processor and controller send each other through their connection
-    // points are made by the host (atome: as the SDK's own host does; plugins whose controller is
-    // separate need them).
     unsafe fn createInstance(&self, cid: *mut TUID, _iid: *mut TUID, obj: *mut *mut std::ffi::c_void) -> i32 {
-        if obj.is_null() {
-            return kResultFalse;
-        }
-        let cid: &[u8] = if cid.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(cid.cast::<u8>(), 16) } };
-        let made = if cid == IMessage::IID {
-            ComWrapper::new(Message::default()).to_com_ptr::<IMessage>().map(|message| message.into_raw().cast())
-        } else if cid == IAttributeList::IID {
-            ComWrapper::new(Attributes::default()).to_com_ptr::<IAttributeList>().map(|list| list.into_raw().cast())
-        } else {
-            None
-        };
-        unsafe { *obj = made.unwrap_or(ptr::null_mut()) };
-        if made.is_some() { kResultOk } else { kNoInterface }
+        unsafe { create_host_object(cid, obj) }
     }
+}
+
+// The messages a plugin's processor and controller send each other through their connection
+// points are made by the host (atome: as the SDK's own host does; plugins whose controller is
+// separate need them).
+pub(super) unsafe fn create_host_object(cid: *mut TUID, obj: *mut *mut std::ffi::c_void) -> i32 {
+    if obj.is_null() {
+        return kResultFalse;
+    }
+    let cid: &[u8] = if cid.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(cid.cast::<u8>(), 16) } };
+    let made = if cid == IMessage::IID {
+        ComWrapper::new(Message::default()).to_com_ptr::<IMessage>().map(|message| message.into_raw().cast())
+    } else if cid == IAttributeList::IID {
+        ComWrapper::new(Attributes::default()).to_com_ptr::<IAttributeList>().map(|list| list.into_raw().cast())
+    } else {
+        None
+    };
+    unsafe { *obj = made.unwrap_or(ptr::null_mut()) };
+    if made.is_some() { kResultOk } else { kNoInterface }
 }
 
 impl IComponentHandlerTrait for Host {

@@ -8,6 +8,15 @@ underneath it, so **Done** always holds exactly what is unreleased.
 
 **Done**
 
+## Release 0.8.23
+
+- **Plugins for hosts that drive them themselves** (`plugins::instance`), beside the effect
+  chains: any speaker layout, sidechains, notes, automation at exact frames, the transport, the
+  plugin's own edits and both of its states. A plugin opens in two halves, one for the main
+  thread and one that can move to the audio thread, where it does not allocate or lock.
+- **CLAP plugins** (feature `clap`), through the same two halves, on Windows, macOS and Linux.
+- **VST3 plugins that have only a Unicode name are found.**
+
 ## Release 0.8.22
 
 - **The output callback wakes the mixer when it has made room** (everywhere but Windows). On a
