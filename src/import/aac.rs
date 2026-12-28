@@ -102,6 +102,10 @@ pub(crate) trait Backend: Send + Sync {
     /// One access unit in; whatever it decodes to appended to `out`,
     /// interleaved.
     fn decode(&mut self, packet: &[u8], out: &mut Vec<f32>) -> Result<(), String>;
+    /// The stream is over: what the decoder still holds, appended to `out`.
+    fn finish(&mut self, _out: &mut Vec<f32>) -> Result<(), String> {
+        Ok(())
+    }
     /// Forgets everything, for a seek.
     fn reset(&mut self);
     /// The rate and channel count the decoder puts out.
@@ -683,6 +687,13 @@ mod platform {
             Ok(())
         }
 
+        fn finish(&mut self, out: &mut Vec<f32>) -> Result<(), String> {
+            // SAFETY: a live MFT.
+            unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }.map_err(|e| failed("finishing", e))?;
+            while self.pull(out)? {}
+            Ok(())
+        }
+
         fn reset(&mut self) {
             // SAFETY: a live MFT.
             unsafe {
@@ -714,6 +725,7 @@ mod platform {
     }
 
     const OUTPUT_FORMAT_CHANGED: isize = -2;
+    const END_OF_STREAM: u32 = 4;
 
     #[link(name = "mediandk")]
     extern "C" {
@@ -881,6 +893,23 @@ mod platform {
             Ok(())
         }
 
+        fn finish(&mut self, out: &mut Vec<f32>) -> Result<(), String> {
+            // SAFETY: a started codec and an index it handed out.
+            let index = unsafe { AMediaCodec_dequeueInputBuffer(self.codec, 50_000) };
+            if index >= 0 {
+                self.time += 1;
+                // SAFETY: as above; nothing in the buffer, marked as the last.
+                unsafe { AMediaCodec_queueInputBuffer(self.codec, index as usize, 0, 0, self.time, END_OF_STREAM) };
+            }
+            loop {
+                let before = out.len();
+                self.drain(out, 20_000);
+                if out.len() == before {
+                    return Ok(());
+                }
+            }
+        }
+
         fn reset(&mut self) {
             // SAFETY: a started codec.
             unsafe { AMediaCodec_flush(self.codec) };
@@ -1012,7 +1041,12 @@ pub(crate) mod symphonia_decoder {
         fn decode_ref(&mut self, packet: &PacketRef<'_>) -> Result<GenericAudioBufferRef<'_>> {
             self.pcm.clear();
 
-            if let Err(reason) = self.backend.decode(packet.data, &mut self.pcm) {
+            let decoded = if packet.data.is_empty() {
+                self.backend.finish(&mut self.pcm)
+            } else {
+                self.backend.decode(packet.data, &mut self.pcm)
+            };
+            if let Err(reason) = decoded {
                 self.buffer.clear();
                 log_unsupported(&reason);
                 return Err(Error::DecodeError("aac: the operating system's decoder refused a packet"));
@@ -1066,8 +1100,11 @@ pub(crate) struct AdtsStream {
     backend: Box<dyn Backend>,
     pending: Vec<f32>,
     taken: usize,
+    /// Whether the decoder was asked for what it still held at the end.
+    drained: bool,
     rate: u32,
     channels: u16,
+    total: u64,
 }
 
 impl AdtsStream {
@@ -1075,15 +1112,16 @@ impl AdtsStream {
         let data = std::fs::read(path).map_err(|error| {
             Error::with_message(ErrorKind::InvalidInput, format!("{}: {error}", path.display()))
         })?;
+        Self::from_data(data, &path.display().to_string())
+    }
 
-        let (_, asc) = Config::from_adts(&data).ok_or_else(|| {
-            Error::with_message(ErrorKind::InvalidInput, format!("{}: not ADTS", path.display()))
+    pub(crate) fn from_data(data: Vec<u8>, name: &str) -> Result<Self, Error> {
+        let (config, asc) = Config::from_adts(&data).ok_or_else(|| {
+            Error::with_message(ErrorKind::InvalidInput, format!("{name}: not ADTS"))
         })?;
 
         let backend = open(&asc).map_err(|reason| Error::with_message(ErrorKind::UnsupportedOperation, reason))?;
-        let (rate, channels) = backend.output();
-
-        Ok(AdtsStream {
+        let mut stream = AdtsStream {
             data,
             cursor: 0,
             asc: asc.to_vec(),
@@ -1091,9 +1129,36 @@ impl AdtsStream {
             backend,
             pending: Vec::new(),
             taken: 0,
-            rate,
-            channels,
-        })
+            drained: false,
+            rate: config.sample_rate,
+            channels: config.channels,
+            total: 0,
+        };
+        let units = std::iter::from_fn(|| stream.next_frame()).count() as u64;
+        stream.cursor = 0;
+        // The decoder names the real rate and channels only once it has decoded a unit.
+        stream.decode_next()?;
+        (stream.rate, stream.channels) = stream.backend.output();
+        stream.total = units * 1024 * u64::from(stream.rate) / u64::from(config.sample_rate.max(1));
+        Ok(stream)
+    }
+
+    /// Decodes units until one yields audio, leaving it in `pending`; `false` at the end.
+    fn decode_next(&mut self) -> Result<bool, Error> {
+        while self.taken >= self.pending.len() {
+            let unit = self.next_frame();
+            if unit.is_none() && std::mem::replace(&mut self.drained, true) {
+                return Ok(false);
+            }
+            self.pending.clear();
+            self.taken = 0;
+            let decoded = match unit {
+                Some((start, end)) => self.backend.decode(&self.data[start..end], &mut self.pending),
+                None => self.backend.finish(&mut self.pending),
+            };
+            decoded.map_err(|reason| Error::with_message(ErrorKind::Other, reason))?;
+        }
+        Ok(true)
     }
 
     /// The next frame's payload, header and CRC skipped.
@@ -1118,6 +1183,10 @@ impl AdtsStream {
 }
 
 impl<S: SampleType> AudioStream<S> for AdtsStream {
+    fn total_frames(&self) -> Option<u64> {
+        Some(self.total)
+    }
+
     fn sample_rate(&self) -> u32 {
         self.rate
     }
@@ -1131,17 +1200,8 @@ impl<S: SampleType> AudioStream<S> for AdtsStream {
     }
 
     fn read(&mut self, out: &mut [S]) -> Result<usize, Error> {
-        while self.taken >= self.pending.len() {
-            let Some((start, end)) = self.next_frame() else {
-                return Ok(0);
-            };
-
-            self.pending.clear();
-            self.taken = 0;
-            let frame = self.data[start..end].to_vec();
-            self.backend
-                .decode(&frame, &mut self.pending)
-                .map_err(|reason| Error::with_message(ErrorKind::Other, reason))?;
+        if !self.decode_next()? {
+            return Ok(0);
         }
 
         let channels = usize::from(self.channels.max(1));
@@ -1163,6 +1223,7 @@ impl<S: SampleType> AudioStream<S> for AdtsStream {
         if frame < self.frame {
             self.backend = open(&self.asc).map_err(|reason| Error::with_message(ErrorKind::UnsupportedOperation, reason))?;
             self.cursor = 0;
+            self.drained = false;
             self.frame = 0;
             self.pending.clear();
             self.taken = 0;
@@ -1170,15 +1231,8 @@ impl<S: SampleType> AudioStream<S> for AdtsStream {
 
         let channels = usize::from(self.channels.max(1));
         while self.frame < frame {
-            if self.taken >= self.pending.len() {
-                let Some((start, end)) = self.next_frame() else { break };
-                self.pending.clear();
-                self.taken = 0;
-                let packet = self.data[start..end].to_vec();
-                self.backend
-                    .decode(&packet, &mut self.pending)
-                    .map_err(|reason| Error::with_message(ErrorKind::Other, reason))?;
-                continue;
+            if !self.decode_next()? {
+                break;
             }
             let frames = ((self.pending.len() - self.taken) / channels) as u64;
             let skip = frames.min(frame - self.frame);

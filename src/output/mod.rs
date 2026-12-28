@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 pub mod clock;
 pub mod mixer;
+mod priority;
 pub mod scheduler;
 pub mod types;
 pub mod utils;
@@ -231,8 +232,11 @@ impl<S: SampleType> OutputClass<S> {
         clock: &PlayClock,
         channels: usize,
         latency: std::time::Duration,
+        patience: std::time::Duration,
+        mixer: Option<&std::thread::Thread>,
     ) {
         let channels = channels.max(1);
+        clock.asked((data.len() / channels) as u64);
 
         let epoch = clear.epoch();
         if epoch != *cleared {
@@ -249,12 +253,29 @@ impl<S: SampleType> OutputClass<S> {
             return;
         }
 
-        let read = buffer.pop_slice(data);
+        let mut read = buffer.pop_slice(data);
+        clock.advance((read / channels) as u64, latency);
+        let wake = || {
+            if let Some(mixer) = mixer.filter(|_| cfg!(not(windows))) {
+                mixer.unpark();
+            }
+        };
+        wake();
+        let asked = std::time::Instant::now();
+        while read < data.len() && asked.elapsed() < patience {
+            let more = buffer.pop_slice(&mut data[read..]);
+            clock.extend((more / channels) as u64);
+            read += more;
+            if more > 0 {
+                wake();
+            } else {
+                std::thread::yield_now();
+            }
+        }
         if read < data.len() {
             // Underrun: pad with silence rather than replaying stale audio.
             data[read..].fill(S::SILENCE);
         }
-        clock.advance((read / channels) as u64, latency);
     }
 
     /// Whether this output's device will open at `rate`, found out by opening it.
@@ -350,16 +371,24 @@ impl<S: SampleType> OutputClass<S> {
         let mut cleared = clear.epoch();
         let clock = self.clock.clone();
         let channels = usize::from(self.channels);
+        let rate = f64::from((self.stream_config.sample_rate).max(1));
+        let mixer = self.mixer.thread();
+        let mut raised = false;
 
         let stream = self.device.build_output_stream(
             self.stream_config,
             move |data: &mut [S], info: &cpal::OutputCallbackInfo| {
                 // How long until what is written now is heard: the device's
                 // buffering and the DAC, as cpal predicts them.
+                if !raised {
+                    raised = true;
+                    priority::raise();
+                }
                 let stamp = info.timestamp();
                 let latency = stamp.playback.duration_since(stamp.callback);
 
-                Self::data_callback(data, &mut buffer, &clear, &mut cleared, &clock, channels, latency)
+                let patience = std::time::Duration::from_secs_f64(data.len() as f64 / channels.max(1) as f64 / rate / 2.0);
+                Self::data_callback(data, &mut buffer, &clear, &mut cleared, &clock, channels, latency, patience, mixer.as_ref())
             },
             Self::err_fn,
             None,

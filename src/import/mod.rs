@@ -44,6 +44,10 @@ use std::path::Path;
 use crate::output::SampleType;
 
 pub mod audio;
+#[cfg(feature = "import")]
+mod edits;
+#[cfg(feature = "import")]
+mod wave;
 mod section;
 
 pub use section::Section;
@@ -555,6 +559,11 @@ fn read_container(file: &mut File, path: &Path) -> Result<Container, Error> {
         return Ok(container);
     }
 
+    // Some taggers put an ID3 tag in front of a FLAC as well.
+    if tag_at(header, 0, b"ID3") && header.len() >= 10 && read_at(file, path, id3_len(header) as u64, 4)? == b"fLaC" {
+        return Ok(Container::Flac);
+    }
+
     // MPEG audio last: it is the only one with no magic number, matched on a
     // pattern loose enough to turn up by chance in another format's data.
     if is_mpeg_audio(file, header).map_err(|error| io_error(path, error))? {
@@ -571,7 +580,7 @@ fn read_container(file: &mut File, path: &Path) -> Result<Container, Error> {
 fn sniff_container(header: &[u8]) -> Option<Container> {
     // RIFF is a generic container — AVI is RIFF too — so the form type at byte
     // 8 is what actually makes it a WAV. Same shape for AIFF's FORM.
-    if tag_at(header, 0, b"RIFF") && tag_at(header, 8, b"WAVE") {
+    if [b"RIFF", b"RF64", b"BW64"].iter().any(|tag| tag_at(header, 0, *tag)) && tag_at(header, 8, b"WAVE") {
         return Some(Container::Wav);
     }
     if tag_at(header, 0, b"FORM") && (tag_at(header, 8, b"AIFF") || tag_at(header, 8, b"AIFC")) {

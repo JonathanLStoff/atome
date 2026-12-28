@@ -87,17 +87,20 @@ mod backend {
 
     use cpal::{Error, ErrorKind, SampleFormat, I24, U24};
     use symphonia::core::audio::GenericAudioBufferRef;
+    use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
     use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
     use symphonia::core::codecs::registry::CodecRegistry;
     use symphonia::core::errors::Error as SymphoniaError;
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-    use symphonia::core::units::{Time, TimeBase};
+    use symphonia::core::packet::Packet;
+    use symphonia::core::units::{Duration, Time, TimeBase, Timestamp};
     use symphonia::core::io::{MediaSource, MediaSourceStream};
     use symphonia::core::meta::{MetadataOptions, StandardVisualKey, Visual};
 
     use crate::output::SampleType;
 
+    use crate::import::edits::{self, Start};
     use crate::import::{AudioStream, CoverArt, Decoded, Samples};
 
     /// Decoders available to every stream this module opens.
@@ -126,7 +129,7 @@ mod backend {
 
     /// Opens `path` for streamed decoding, converting into `S` as it goes.
     pub(super) fn open<S: SampleType>(path: &Path) -> Result<Box<dyn AudioStream<S>>, Error> {
-        Ok(Box::new(SymphoniaStream::open(path)?))
+        led(open_parts(path)?)
     }
 
     /// Opens audio read from `reader` for streamed decoding. `name` is what
@@ -135,13 +138,106 @@ mod backend {
         reader: Box<dyn super::super::ReadSeek>,
         name: &str,
     ) -> Result<Box<dyn AudioStream<S>>, Error> {
-        let source = Box::new(Seekable(reader));
-        Ok(Box::new(SymphoniaStream::from_parts(open_source(source, Path::new(name))?)))
+        let source = Box::new(Seekable::new(reader)?);
+        led(open_source(source, Path::new(name))?)
     }
 
-    /// Any `Read + Seek` as Symphonia's media source. Its length is not asked
-    /// for: the probe and the decoders only need to read and seek.
-    struct Seekable(Box<dyn super::super::ReadSeek>);
+    fn led<S: SampleType>(opened: Opened) -> Result<Box<dyn AudioStream<S>>, Error> {
+        let start = opened.start;
+        let inner = SymphoniaStream::from_parts(opened);
+        if start == Start::default() {
+            return Ok(Box::new(inner));
+        }
+        let mut stream = Led { inner, start, silence: 0, drop: 0, scratch: Vec::new() };
+        stream.rewind(stream.frames(start.silence));
+        Ok(Box::new(stream))
+    }
+
+    /// A stream that starts where its file says the sound does: past the
+    /// lead-in its encoder wrote, after the silence the file asks for.
+    struct Led<S: SampleType> {
+        inner: SymphoniaStream<S>,
+        start: Start,
+        /// Samples of silence still to hand over.
+        silence: u64,
+        /// Samples still to decode and leave out.
+        drop: u64,
+        scratch: Vec<S>,
+    }
+
+    impl<S: SampleType> Led<S> {
+        fn frames(&self, seconds: f64) -> u64 {
+            (seconds * f64::from(AudioStream::<S>::sample_rate(&self.inner))).round() as u64
+        }
+
+        fn rewind(&mut self, silence: u64) {
+            let channels = u64::from(AudioStream::<S>::channels(&self.inner).max(1));
+            self.silence = silence * channels;
+            self.drop = self.frames(self.start.lead) * channels;
+        }
+    }
+
+    impl<S: SampleType> AudioStream<S> for Led<S> {
+        /// The decoder is put one lead-in early and that much is left out, so
+        /// it also has the packet before the one heard, which AAC needs.
+        fn seek(&mut self, frame: u64) -> Result<u64, Error> {
+            let frame = AudioStream::<S>::total_frames(self).map_or(frame, |total| frame.min(total));
+            let silence = self.frames(self.start.silence);
+            self.inner.seek(frame.saturating_sub(silence))?;
+            self.rewind(silence.saturating_sub(frame));
+            Ok(frame)
+        }
+
+        fn sample_rate(&self) -> u32 {
+            AudioStream::<S>::sample_rate(&self.inner)
+        }
+
+        fn channels(&self) -> u16 {
+            AudioStream::<S>::channels(&self.inner)
+        }
+
+        fn total_frames(&self) -> Option<u64> {
+            let frames = AudioStream::<S>::total_frames(&self.inner)?;
+            Some(frames.saturating_sub(self.frames(self.start.lead)) + self.frames(self.start.silence))
+        }
+
+        fn source_format(&self) -> SampleFormat {
+            AudioStream::<S>::source_format(&self.inner)
+        }
+
+        fn read(&mut self, out: &mut [S]) -> Result<usize, Error> {
+            if self.silence > 0 {
+                let count = out.len().min(self.silence as usize);
+                out[..count].fill(S::SILENCE);
+                self.silence -= count as u64;
+                return Ok(count);
+            }
+            while self.drop > 0 {
+                self.scratch.resize(self.drop.min(4_096) as usize, S::SILENCE);
+                let read = self.inner.read(&mut self.scratch)?;
+                if read == 0 {
+                    self.drop = 0;
+                    return Ok(0);
+                }
+                self.drop -= read as u64;
+            }
+            self.inner.read(out)
+        }
+    }
+
+    /// Any `Read + Seek` as Symphonia's media source, with its length: the Ogg
+    /// demuxer cannot seek without one.
+    struct Seekable(Box<dyn super::super::ReadSeek>, u64);
+
+    impl Seekable {
+        fn new(mut reader: Box<dyn super::super::ReadSeek>) -> Result<Self, Error> {
+            let failed = |error: std::io::Error| Error::with_message(ErrorKind::Other, format!("could not seek: {error}"));
+            let at = std::io::Seek::stream_position(&mut reader).map_err(failed)?;
+            let length = std::io::Seek::seek(&mut reader, std::io::SeekFrom::End(0)).map_err(failed)?;
+            std::io::Seek::seek(&mut reader, std::io::SeekFrom::Start(at)).map_err(failed)?;
+            Ok(Seekable(reader, length))
+        }
+    }
 
     impl std::io::Read for Seekable {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
@@ -161,7 +257,7 @@ mod backend {
         }
 
         fn byte_len(&self) -> Option<u64> {
-            None
+            Some(self.1)
         }
     }
 
@@ -179,6 +275,14 @@ mod backend {
         time_base: Option<TimeBase>,
         /// The frame `pending` starts at, where the packet said.
         pending_at: Option<u64>,
+        /// AAC: the frame the next audio out of the decoder starts at. An
+        /// operating system's decoder answers a packet or two late, so the
+        /// packet just fed does not say.
+        next_at: Option<u64>,
+        /// Seconds the first packet starts before the sound does.
+        early: f64,
+        /// Whether the decoder was asked for what it still held at the end.
+        drained: bool,
         sample_rate: u32,
         channels: u16,
         /// The track's length in frames at `declared_rate`, as the container counts it.
@@ -240,6 +344,8 @@ mod backend {
         /// Bits per sample as the container declares them, which is the only
         /// reliable statement of the file's width.
         bits: Option<u32>,
+        /// Where the file says its sound starts.
+        start: Start,
     }
 
     /// Probes `path` for embedded cover art (front cover first, otherwise the
@@ -254,7 +360,7 @@ mod backend {
         reader: Box<dyn super::super::ReadSeek>,
         name: &str,
     ) -> Result<Option<CoverArt>, Error> {
-        probe_cover_art(Box::new(Seekable(reader)), Path::new(name))
+        probe_cover_art(Box::new(Seekable::new(reader)?), Path::new(name))
     }
 
     fn probe_cover_art(source: Box<dyn MediaSource>, path: &Path) -> Result<Option<CoverArt>, Error> {
@@ -322,6 +428,9 @@ mod backend {
     /// [`open_parts`] on a source already open: a file, or any reader.
     /// `path` is only what errors call it.
     fn open_source(source: Box<dyn MediaSource>, path: &Path) -> Result<Opened, Error> {
+        let failed = |error: std::io::Error| Error::with_message(ErrorKind::Other, format!("could not read {}: {error}", path.display()));
+        let mut source = super::super::wave::mend(source).map_err(failed)?;
+        let starts = edits::starts(source.as_mut()).map_err(failed)?;
         let source = MediaSourceStream::new(source, Default::default());
 
         // No `Hint`: the extension is exactly the thing this crate refuses to
@@ -340,7 +449,8 @@ mod backend {
             .ok_or_else(|| unreadable(path, "no audio track"))?;
 
         let track_id = track.id;
-        let total_frames = track.num_frames;
+        // A file in fragments says nothing: its header counts none.
+        let total_frames = track.num_frames.filter(|frames| *frames > 0);
         let time_base = track.time_base;
 
         let params = track
@@ -374,6 +484,10 @@ mod backend {
             .ok_or_else(|| unreadable(path, "no channel count"))?;
 
         let declared_rate = params.sample_rate;
+        let mut start = edits::start_of(&starts, track_id);
+        if params.codec != CODEC_ID_AAC {
+            start.lead = 0.0;
+        }
 
         // `sample_format` is left unset by every decoder tried here, so the
         // bit depth is what there is to go on.
@@ -389,6 +503,7 @@ mod backend {
             total_frames,
             declared_rate,
             bits,
+            start,
         })
     }
 
@@ -458,12 +573,13 @@ mod backend {
             mut format,
             mut decoder,
             track_id,
-            time_base: _,
+            time_base,
             sample_rate,
             channels,
             total_frames,
             declared_rate,
             bits,
+            mut start,
         } = open_parts(path)?;
 
         // At the rate the decoder settles on, which it may only name after a packet.
@@ -474,6 +590,7 @@ mod backend {
         };
         let mut collected: Option<Samples> = None;
         let mut emitted = 0u64;
+        let mut drained = decoder.codec_params().codec != CODEC_ID_AAC;
 
         loop {
             let limit = limit_now(decoder.as_ref());
@@ -483,12 +600,20 @@ mod backend {
 
             let packet = match format.next_packet() {
                 Ok(Some(packet)) => packet,
+                Ok(None) | Err(SymphoniaError::ResetRequired) if !drained => {
+                    drained = true;
+                    last_call(track_id)
+                }
                 Ok(None) | Err(SymphoniaError::ResetRequired) => break,
                 Err(error) => return Err(stream_failed("demuxing", error)),
             };
 
             if packet.track_id != track_id {
                 continue;
+            }
+
+            if collected.is_none() && decoder.codec_params().codec == CODEC_ID_AAC {
+                start.lead = start.lead.max(before_start(time_base, packet.pts));
             }
 
             let buffer = match decoder.decode(&packet) {
@@ -520,13 +645,36 @@ mod backend {
             .map(|channels| channels.count() as u16)
             .unwrap_or(channels);
 
+        // An empty file never produced a packet, so the header's word is
+        // all there is.
+        let mut samples = collected.unwrap_or_else(|| empty_for(native_format(bits, None)));
+        let count = |seconds: f64| (seconds * f64::from(sample_rate)).round() as usize * usize::from(channels.max(1));
+        begin(&mut samples, count(start.lead), count(start.silence));
+
         Ok(Decoded {
-            // An empty file never produced a packet, so the header's word is
-            // all there is.
-            samples: collected.unwrap_or_else(|| empty_for(native_format(bits, None))),
+            samples,
             sample_rate,
             channels,
         })
+    }
+
+    /// Puts `silence` samples of silence where the first `lead` were.
+    fn begin(samples: &mut Samples, lead: usize, silence: usize) {
+        fn swap<T: SampleType>(samples: &mut Vec<T>, lead: usize, silence: usize) {
+            samples.splice(..lead.min(samples.len()), std::iter::repeat_n(T::SILENCE, silence));
+        }
+        match samples {
+            Samples::U8(samples) => swap(samples, lead, silence),
+            Samples::I8(samples) => swap(samples, lead, silence),
+            Samples::U16(samples) => swap(samples, lead, silence),
+            Samples::I16(samples) => swap(samples, lead, silence),
+            Samples::U24(samples) => swap(samples, lead, silence),
+            Samples::I24(samples) => swap(samples, lead, silence),
+            Samples::U32(samples) => swap(samples, lead, silence),
+            Samples::I32(samples) => swap(samples, lead, silence),
+            Samples::F32(samples) => swap(samples, lead, silence),
+            Samples::F64(samples) => swap(samples, lead, silence),
+        }
     }
 
     /// An empty buffer of the given format.
@@ -587,11 +735,19 @@ mod backend {
         }
     }
 
-    impl<S: SampleType> SymphoniaStream<S> {
-        fn open(path: &Path) -> Result<Self, Error> {
-            Ok(Self::from_parts(open_parts(path)?))
-        }
+    /// Seconds of the first packet that come before the start: Matroska counts
+    /// an encoder's lead-in below zero.
+    fn before_start(time_base: Option<TimeBase>, ts: Timestamp) -> f64 {
+        time_base.and_then(|base| base.calc_time(ts)).map_or(0.0, |time| (-time.as_secs_f64()).max(0.0))
+    }
 
+    /// The packet with nothing in it that asks an AAC decoder for the audio
+    /// it still holds, once the file has no more.
+    fn last_call(track: u32) -> Packet {
+        Packet::new(track, Timestamp::ZERO, Duration::ZERO, Vec::new())
+    }
+
+    impl<S: SampleType> SymphoniaStream<S> {
         fn from_parts(opened: Opened) -> Self {
             let Opened {
                 format,
@@ -603,14 +759,18 @@ mod backend {
                 total_frames,
                 declared_rate,
                 bits,
+                start: _,
             } = opened;
 
-            SymphoniaStream {
+            let mut stream = SymphoniaStream {
                 format: Some(format),
                 decoder,
                 track_id,
                 time_base,
                 pending_at: None,
+                next_at: None,
+                early: 0.0,
+                drained: false,
                 sample_rate,
                 channels,
                 total_frames,
@@ -620,40 +780,69 @@ mod backend {
                 scratch: Vec::new(),
                 taken: 0,
                 emitted: 0,
+            };
+            // An OS AAC decoder names the stream's real rate and channels only once it has decoded
+            // a packet, and callers ask for both before their first read. The audio waits in
+            // `pending`; an error here comes back from that first read.
+            if stream.decoder.codec_params().codec == CODEC_ID_AAC {
+                let _ = stream.decode_next();
+                let channels = usize::from(AudioStream::<S>::channels(&stream).max(1));
+                let mut early = (stream.early * f64::from(AudioStream::<S>::sample_rate(&stream))).round() as usize * channels;
+                while early >= stream.pending.len() && early > 0 && !stream.pending.is_empty() {
+                    early -= stream.pending.len();
+                    stream.pending.clear();
+                    let _ = stream.decode_next();
+                }
+                stream.taken = early.min(stream.pending.len());
             }
+            stream
         }
 
         /// Decodes packets until one yields audio, leaving it in `pending`.
         ///
         /// Returns `false` at the end of the track.
         fn decode_next(&mut self) -> Result<bool, Error> {
+            let aac = self.decoder.codec_params().codec == CODEC_ID_AAC;
             loop {
                 let Some(format) = self.format.as_mut() else { return Ok(false) };
                 let packet = match format.next_packet() {
                     Ok(Some(packet)) => packet,
-                    Ok(None) => return Ok(false),
                     // A reset means the track list changed underneath us, which
                     // this stream has no way to follow — end rather than
                     // silently decode something else.
-                    Err(SymphoniaError::ResetRequired) => return Ok(false),
+                    Ok(None) | Err(SymphoniaError::ResetRequired) if aac && !self.drained => {
+                        self.drained = true;
+                        last_call(self.track_id)
+                    }
+                    Ok(None) | Err(SymphoniaError::ResetRequired) => return Ok(false),
                     Err(error) => return Err(stream_failed("demuxing", error)),
                 };
 
                 if packet.track_id != self.track_id {
                     continue;
                 }
-                let at = self.frame_of(packet.pts);
+                let mut at = self.frame_of(packet.pts);
+                if aac {
+                    if self.next_at.is_none() {
+                        self.early = before_start(self.time_base, packet.pts);
+                    }
+                    at = Some(*self.next_at.get_or_insert(at.unwrap_or(0)));
+                }
 
                 match self.decoder.decode(&packet) {
                     Ok(decoded) => {
                         self.pending_at = at;
                         self.scratch.clear();
+                        let decoded_channels = decoded.spec().channels().count().max(1);
                         decoded.copy_to_vec_interleaved(&mut self.scratch);
 
                         self.pending.clear();
                         self.pending
                             .extend(self.scratch.iter().copied().map(S::from_f32));
                         self.taken = 0;
+                        if let Some(next) = self.next_at.as_mut() {
+                            *next += (self.pending.len() / decoded_channels) as u64;
+                        }
 
                         // A packet can legitimately decode to nothing — a
                         // priming frame wholly trimmed by gapless handling —
@@ -728,6 +917,8 @@ mod backend {
                 self.pending.clear();
                 self.taken = 0;
                 self.pending_at = None;
+                self.next_at = None;
+                self.drained = false;
 
                 if !self.decode_next()? {
                     break;
@@ -1120,6 +1311,16 @@ pub(super) fn read_reader<S: SampleType>(
 ) -> Result<Box<dyn AudioStream<S>>, Error> {
     #[cfg(feature = "import")]
     {
+        let mut reader = reader;
+        let failed = |error: std::io::Error| Error::with_message(cpal::ErrorKind::Other, format!("{name}: {error}"));
+        let mut header = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut reader, 4), &mut header).map_err(failed)?;
+        std::io::Seek::rewind(&mut reader).map_err(failed)?;
+        if super::is_adts_header(&header) {
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut data).map_err(failed)?;
+            return Ok(Box::new(super::aac::AdtsStream::from_data(data, name)?));
+        }
         backend::open_reader(reader, name)
     }
 

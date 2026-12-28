@@ -63,6 +63,8 @@ struct State {
     frames_before: AtomicU64,
     /// Frames the most recent callback handed over.
     period: AtomicU64,
+    /// The most frames one callback has asked for.
+    longest: AtomicU64,
     /// When the most recent callback ran, in nanoseconds from `epoch`, plus
     /// one — so zero can mean "never".
     called_at: AtomicU64,
@@ -85,6 +87,7 @@ impl PlayClock {
                 frames_before: AtomicU64::new(0),
                 period: AtomicU64::new(0),
                 called_at: AtomicU64::new(0),
+                longest: AtomicU64::new(0),
                 latency: AtomicU64::new(0),
                 open: AtomicBool::new(false),
                 furthest: AtomicU64::new(0),
@@ -163,7 +166,7 @@ impl PlayClock {
         }
 
         let rate = u64::from(state.sample_rate.load(Ordering::Relaxed));
-        let period = frames_to_nanos(state.period.load(Ordering::Relaxed), rate);
+        let period = frames_to_nanos(state.period.load(Ordering::Relaxed).max(state.longest.load(Ordering::Relaxed)), rate);
         let allowance = Duration::from_nanos(period.saturating_mul(u64::from(STALL_PERIODS)))
             .max(STALL_FLOOR);
 
@@ -195,6 +198,12 @@ impl PlayClock {
     ///
     /// Relaxed stores for the numbers and a release store of the time last, so
     /// a reader that sees the new time sees the numbers that go with it.
+    /// The device asked for a block of `frames`. Devices ask for blocks of uneven
+    /// size, so [`is_running`](Self::is_running) goes by the longest one so far.
+    pub(crate) fn asked(&self, frames: u64) {
+        self.state.longest.fetch_max(frames, Ordering::Relaxed);
+    }
+
     pub(crate) fn advance(&self, frames: u64, latency: Duration) {
         let state = &*self.state;
 
@@ -206,6 +215,10 @@ impl PlayClock {
 
         let now = state.epoch.elapsed().as_nanos() as u64;
         state.called_at.store(now.saturating_add(1), Ordering::Release);
+    }
+
+    pub(crate) fn extend(&self, frames: u64) {
+        self.state.period.fetch_add(frames, Ordering::Relaxed);
     }
 }
 

@@ -383,6 +383,14 @@ impl Biquad {
         );
     }
 
+    /// What [`Self::low_pass`] and [`Self::high_pass`] at the same corner
+    /// leave out: the three add up to the input exactly.
+    fn between(&mut self, cutoff_hz: f32, q: f32, sample_rate: f32) {
+        let (_, sin, cos) = angles(cutoff_hz, sample_rate);
+        let alpha = sin / (2.0 * q.max(0.01));
+        self.set(alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos, 1.0 - alpha);
+    }
+
     fn peaking(&mut self, centre_hz: f32, q: f32, gain_db: f32, sample_rate: f32) {
         let a = 10.0_f32.powf(gain_db / 40.0);
         let (_, sin, cos) = angles(centre_hz, sample_rate);
@@ -1925,12 +1933,15 @@ parameters! {
 /// Compression keyed on the highs: a high-pass detector, 4:1 above the
 /// threshold, a fixed 1 ms attack and 60 ms release.
 ///
-/// Split-band by default: only the high-passed part is turned down, so the
-/// voice under the "s" keeps its level. Past eight channels the rest are
-/// turned down whole.
+/// Split-band by default: a high shelf at `frequency_hz` is turned down, so
+/// the voice under the "s" keeps its level. The shelf takes the band around
+/// the corner down by half the reduction; without that, the high-passed part
+/// is a quarter turn out of phase there and cancels nothing. Past eight
+/// channels the rest are turned down whole.
 pub struct DeEsserEffect {
     params: DeEsserParams,
     filters: PerChannel<Biquad>,
+    betweens: PerChannel<Biquad>,
     /// Reduction applied, in dB. Negative or zero.
     reduction_db: f32,
     sample_rate: u32,
@@ -1941,6 +1952,7 @@ impl DeEsserEffect {
         Self {
             params: DeEsserParams::default(),
             filters: PerChannel::new(),
+            betweens: PerChannel::new(),
             reduction_db: 0.0,
             sample_rate,
         }
@@ -1969,15 +1981,21 @@ impl Effect for DeEsserEffect {
         for filter in filters.iter_mut() {
             filter.high_pass(frequency_hz, std::f32::consts::FRAC_1_SQRT_2, rate);
         }
+        let betweens = self.betweens.get(channels);
+        for filter in betweens.iter_mut() {
+            filter.between(frequency_hz, std::f32::consts::FRAC_1_SQRT_2, rate);
+        }
 
         for frame in buffer.chunks_mut(channels) {
             let mut highs = [0.0_f32; 8];
+            let mut corners = [0.0_f32; 8];
             let mut peak = 0.0_f32;
             for (channel, (sample, filter)) in frame.iter().zip(filters.iter_mut()).enumerate() {
                 let high = filter.process(*sample);
                 peak = peak.max(high.abs());
                 if channel < highs.len() {
                     highs[channel] = high;
+                    corners[channel] = betweens[channel].process(*sample);
                 }
             }
 
@@ -1986,12 +2004,13 @@ impl Effect for DeEsserEffect {
             let coefficient = if wanted < self.reduction_db { attack } else { release };
             self.reduction_db += coefficient * (wanted - self.reduction_db);
             let gain = from_db(self.reduction_db);
+            let corner_gain = gain.sqrt();
 
             for (channel, sample) in frame.iter_mut().enumerate() {
                 if wideband || channel >= highs.len() {
                     *sample *= gain;
                 } else {
-                    *sample -= highs[channel] * (1.0 - gain);
+                    *sample -= highs[channel] * (1.0 - gain) + corners[channel] * (1.0 - corner_gain);
                 }
             }
         }
@@ -1999,6 +2018,7 @@ impl Effect for DeEsserEffect {
 
     fn reset(&mut self) {
         self.filters.clear();
+        self.betweens.clear();
         self.reduction_db = 0.0;
     }
 }

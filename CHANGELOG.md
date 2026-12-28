@@ -8,6 +8,41 @@ underneath it, so **Done** always holds exactly what is unreleased.
 
 **Done**
 
+## Release 0.8.22
+
+- **The output callback wakes the mixer when it has made room** (everywhere but Windows). On a
+  device that asks for more than one buffer at a time the callback spun until the mixer's sleep
+  ran out, on every block, playing or not: 22 % of a core on an idle Android phone.
+- **`PlayClock::is_running` goes by the longest block the device has asked for**, not the last
+  one. A device that asks for uneven blocks (Android) could look stopped while it played.
+- **An output callback that comes up short waits for the mixer** (up to half its own length)
+  instead of filling the rest with silence, and the mixer looks for room every millisecond
+  while something plays. Devices that ask for more than one buffer at a time no longer drop
+  sound.
+- **The mixer and the output callback run at Windows' "Pro Audio" priority**, so a busy
+  computer no longer makes them late. A 512-frame buffer on a 10 ms device broke up once or
+  twice a second on an idle computer, five times a second on a busy one.
+- **A cancelled voice stays silent.** A block its feeder had queued at the moment of the
+  cancel was still played, a short burst after the sound had stopped.
+- **WAVE files with a wrong header are read to their end**: one a recorder never finished, a
+  copy cut short, one written to a pipe, and RF64 files up to 4 GB.
+- **An AAC stream knows its rate and channels as soon as it is open.** On Windows an AAC file
+  at 24 kHz or less was read as twice the rate, and mono as stereo, so it played two or four
+  times too fast.
+- **`import::stream_reader` reads bare ADTS** (`.aac`), as `import::stream` already did, and
+  a bare ADTS stream reports `total_frames`.
+- **AAC in MP4, MOV and MKV starts where the file says.** The encoder's lead-in (about 21 ms) was
+  played as part of the sound, so a video's sound was that much behind its picture. A sound an
+  MP4 starts later than its picture now gets the silence in front of it too.
+- **A seek in AAC is exact, and its end is no longer lost**, where the operating system's decoder
+  answers a packet late (Windows, Android). A seek landed 21 ms early, and the last 21 ms were cut.
+- **MP4 files in fragments play.** Their header counts no frames, which was read as an empty file.
+- **The de-esser turns the highs down where S sounds are.** Its high-passed part was out of phase
+  with the sound around the corner, so taking it away cancelled next to nothing there: 0.7 dB of
+  a 12 dB range at 8 kHz.
+- **Readers report their length to the demuxers**, so Ogg Vorbis and Opus can seek from a
+  reader.
+
 ## Release 0.8.21
 
 - **A producer can wait for room in the mixer's command queue** (`Scheduler::wait_for_space`,

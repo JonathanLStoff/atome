@@ -26,7 +26,7 @@
 use super::types::SampleType;
 use ringbuf::traits::{Consumer, Observer, Producer};
 use ringbuf::{HeapCons, HeapProd};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -36,6 +36,9 @@ use std::time::{Duration, Instant};
 const IDLE_POLL: Duration = Duration::from_micros(500);
 /// And at the most, however long the output's buffer.
 const IDLE_MAX: Duration = Duration::from_millis(5);
+const PLAYING_POLL: Duration = Duration::from_millis(1);
+/// How many cancelled voices are remembered.
+const GONE_KEPT: usize = 256;
 
 /// Furthest ahead of the play cursor a command may schedule samples, in samples.
 /// Caps how large the accumulation buffer can grow from a bad index.
@@ -265,6 +268,24 @@ pub struct Voices {
     aux: Mutex<Vec<SendChange>>,
 }
 
+/// Sleeps for `time`, or until the output callback has made room and wakes the
+/// mixer. Windows sleeps it out: its timed parks are only as fine as the system
+/// timer (up to 16 ms), its sleeps are finer.
+fn nap(time: Duration) {
+    if cfg!(windows) {
+        thread::sleep(time);
+    } else {
+        thread::park_timeout(time);
+    }
+}
+
+fn forget(gone: &mut VecDeque<u64>, voice: u64) {
+    if gone.len() == GONE_KEPT {
+        gone.pop_front();
+    }
+    gone.push_back(voice);
+}
+
 fn take_all<T>(list: &Mutex<Vec<T>>) -> Vec<T> {
     std::mem::take(&mut *list.lock().unwrap_or_else(PoisonError::into_inner))
 }
@@ -349,6 +370,9 @@ pub struct Mixer<S: SampleType> {
     /// Voiced samples not yet committed, by voice: each segment's absolute
     /// index and its samples. Summed into `mix` only as they are flushed.
     voices: HashMap<u64, Vec<(usize, Vec<S>)>>,
+    /// The voices cancelled last. What their feeder still had on its way when
+    /// they were cancelled is dropped as it arrives, not played.
+    gone: VecDeque<u64>,
     /// Voices to take back.
     cancels: Arc<Voices>,
     /// The level of each voice that is not simply as scheduled.
@@ -437,6 +461,7 @@ impl<S: SampleType> Mixer<S> {
             clear: Arc::new(ClearSignal::default()),
             cleared: 0,
             voices: HashMap::new(),
+            gone: VecDeque::new(),
             cancels: Arc::new(Voices::default()),
             gains: HashMap::new(),
             passes: Arc::new(AtomicU64::new(0)),
@@ -548,6 +573,10 @@ impl<S: SampleType> Mixer<S> {
             samples,
             voice,
         } = command;
+
+        if voice.is_some_and(|voice| self.gone.contains(&voice)) {
+            return;
+        }
 
         // Anything at or before the cursor was already handed to the callback,
         // so only the tail of a late command can still be mixed.
@@ -711,13 +740,14 @@ impl<S: SampleType> Mixer<S> {
         // A fade out that has run its course takes its voice with it; a ramp
         // that ended back at one, or whose voice played out long ago, is
         // forgotten.
-        let voices = &mut self.voices;
+        let (voices, gone) = (&mut self.voices, &mut self.gone);
         self.gains.retain(|voice, ramp| {
             if !ramp.done(to) {
                 return true;
             }
             if ramp.then_cancel {
                 voices.remove(voice);
+                forget(gone, *voice);
                 return false;
             }
             ramp.to != 1.0 && to.saturating_sub(ramp.seen) < MAX_SCHEDULE_AHEAD
@@ -796,6 +826,7 @@ impl<S: SampleType> Mixer<S> {
 
         for voice in self.cancels.take() {
             self.voices.remove(&voice);
+            forget(&mut self.gone, voice);
             self.gains.remove(&voice);
             self.weights.remove(&voice);
             self.sends.remove(&voice);
@@ -850,9 +881,11 @@ impl<S: SampleType> Mixer<S> {
     /// Runs [`tick`](Self::tick) until `running` is cleared, sleeping only when
     /// a pass finds nothing to do.
     pub fn run(mut self, running: Arc<AtomicBool>) {
+        super::priority::raise();
         while running.load(Ordering::Relaxed) {
             if !self.tick() {
-                thread::sleep(self.idle);
+                let playing = !self.mix.is_empty();
+                nap(if playing { self.idle.min(PLAYING_POLL) } else { self.idle });
             }
             self.passes.fetch_add(1, Ordering::Relaxed);
         }
@@ -935,6 +968,11 @@ impl MixerHandle {
     /// `None` takes it off. Heard from the next buffer.
     pub fn set_master(&self, effect: Option<crate::plugins::Plugin>, channels: u16) {
         *self.master.lock().unwrap_or_else(PoisonError::into_inner) = effect.map(|effect| (effect, channels));
+    }
+
+    /// The mixer's thread, for the output callback to wake.
+    pub(crate) fn thread(&self) -> Option<thread::Thread> {
+        self.thread.as_ref().map(|thread| thread.thread().clone())
     }
 
     /// Whether the mixer thread is still running. A thread that panicked or

@@ -58,10 +58,15 @@ fn write_frame(out: &mut impl Write, op: u8, payload: &[u8]) -> std::io::Result<
     out.flush()
 }
 
+const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
 fn read_frame(input: &mut impl Read) -> std::io::Result<(u8, Vec<u8>)> {
     let mut head = [0u8; 5];
     input.read_exact(&mut head)?;
     let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "plugin host frame too large"));
+    }
     let mut payload = vec![0u8; len];
     input.read_exact(&mut payload)?;
     Ok((head[0], payload))
