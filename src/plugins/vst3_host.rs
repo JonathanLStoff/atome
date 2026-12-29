@@ -288,7 +288,7 @@ fn empty_pclass_info() -> PClassInfo {
 }
 
 #[allow(clippy::cast_sign_loss)]
-pub(super) fn char8_array_to_string(array: &[i8]) -> String {
+pub(super) fn char8_array_to_string(array: &[std::ffi::c_char]) -> String {
     // VST3 char8 is signed on Apple, unsigned elsewhere; the cast
     // preserves bit pattern.
     let bytes: Vec<u8> = array
@@ -300,7 +300,7 @@ pub(super) fn char8_array_to_string(array: &[i8]) -> String {
 }
 
 #[allow(clippy::cast_sign_loss)]
-pub(super) fn tuid_to_hex(cid: &[i8; 16]) -> String {
+pub(super) fn tuid_to_hex(cid: &[std::ffi::c_char; 16]) -> String {
     use std::fmt::Write;
     let mut s = String::with_capacity(32);
     for &b in cid {
@@ -316,7 +316,7 @@ pub(super) fn hex_to_tuid(hex: &str) -> Option<TUID> {
     }
     let mut out: TUID = [0; 16];
     for i in 0..16 {
-        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()? as i8;
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()? as std::ffi::c_char;
     }
     Some(out)
 }
@@ -814,7 +814,7 @@ pub(super) unsafe fn create_editor_view(controller: &ComPtr<IEditController>) ->
 
 pub(super) fn platform_type_for_handle(
     handle: truce_rack_core::editor::WindowHandle,
-) -> (*const i8, *mut std::ffi::c_void) {
+) -> (*const std::ffi::c_char, *mut std::ffi::c_void) {
     use truce_rack_core::editor::WindowHandle;
     match handle {
         WindowHandle::NSView(p) => (kPlatformTypeNSView, p),
@@ -832,7 +832,7 @@ where
 {
     let mut obj: *mut std::ffi::c_void = ptr::null_mut();
     // `com_scrape_types::Guid` and `TUID` share the same
-    // `[i8; 16]` layout — reinterpret to avoid an extra copy.
+    // `[c_char; 16]` layout — reinterpret to avoid an extra copy.
     let iid_bytes: &TUID =
         unsafe { &*(std::ptr::from_ref::<vst3::com_scrape_types::Guid>(&I::IID).cast::<TUID>()) };
     let cid_ptr = cid.as_ptr();

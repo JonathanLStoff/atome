@@ -8,6 +8,10 @@ underneath it, so **Done** always holds exactly what is unreleased.
 
 **Done**
 
+## Release 0.8.25
+
+- **VST3 hosting compiles on ARM Linux and ARM Android**, where a C `char` has no sign.
+
 ## Release 0.8.24
 
 - **LV2 plugins** (feature `lv2`), through the same two halves as VST3 and CLAP, on Windows, macOS
