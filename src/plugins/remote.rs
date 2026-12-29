@@ -160,6 +160,9 @@ impl Remote {
         if self.dead {
             return Err("the plugin host has stopped".into());
         }
+        if payload.len() > MAX_FRAME_BYTES {
+            return Err("the request is too large for the plugin host".into());
+        }
         let result = write_frame(&mut self.to, op, payload).and_then(|()| read_frame(&mut self.from));
         match result {
             Ok((0, reply)) => Ok(reply),
@@ -276,11 +279,15 @@ pub fn host_main() -> i32 {
             let frame = read_frame(&mut input);
             let stop = frame.is_err();
             if requests.send(frame).is_err() || stop {
-                return;
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                std::process::exit(0);
             }
         }
     });
-    let mut out = std::io::stdout().lock();
+    let Ok(replies) = take_stdout() else {
+        return 1;
+    };
+    let mut out = std::io::BufWriter::new(replies);
     let mut plugin: Option<Plugin> = None;
     let mut channels_loaded = 2u16;
     loop {
@@ -297,7 +304,13 @@ pub fn host_main() -> i32 {
             }
             return 0;
         }
-        let reply = serve(op, &payload, &mut plugin, &mut channels_loaded);
+        let reply = serve(op, &payload, &mut plugin, &mut channels_loaded).and_then(|bytes| {
+            if bytes.len() > MAX_FRAME_BYTES {
+                Err("the plugin's reply is too large to send".to_string())
+            } else {
+                Ok(bytes)
+            }
+        });
         let written = match reply {
             Ok(bytes) => write_frame(&mut out, 0, &bytes),
             Err(message) => write_frame(&mut out, 1, message.as_bytes()),
@@ -305,6 +318,58 @@ pub fn host_main() -> i32 {
         if written.is_err() {
             return 1;
         }
+    }
+}
+
+/// Takes the helper's replies off standard output: returns the stream the host reads, and points
+/// this process's standard output at its standard error, so nothing a plugin prints reaches the
+/// host. Call it once, before any plugin loads.
+///
+/// # Errors
+///
+/// Standard output could not be duplicated.
+pub fn take_stdout() -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    let replies = {
+        use std::os::windows::io::AsHandle;
+        std::io::stdout().as_handle().try_clone_to_owned()?
+    };
+    #[cfg(not(windows))]
+    let replies = {
+        use std::os::fd::AsFd;
+        std::io::stdout().as_fd().try_clone_to_owned()?
+    };
+    redirect_stdout();
+    Ok(std::fs::File::from(replies))
+}
+
+#[cfg(windows)]
+fn redirect_stdout() {
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+        fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
+    }
+    extern "C" {
+        fn _dup2(from: i32, to: i32) -> i32;
+    }
+    // SAFETY: plain C runtime and Win32 calls on this process's own standard descriptors and handles.
+    unsafe {
+        _dup2(2, 1);
+        SetStdHandle(STD_OUTPUT_HANDLE, GetStdHandle(STD_ERROR_HANDLE));
+    }
+}
+
+#[cfg(not(windows))]
+fn redirect_stdout() {
+    extern "C" {
+        fn dup2(from: i32, to: i32) -> i32;
+    }
+    // SAFETY: a plain C call on this process's own standard descriptors.
+    unsafe {
+        dup2(2, 1);
     }
 }
 

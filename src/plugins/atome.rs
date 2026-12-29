@@ -693,7 +693,7 @@ parameters! {
 /// A resonant low-pass or high-pass.
 pub struct FilterEffect {
     params: FilterParams,
-    applied: Option<FilterParams>,
+    applied: Option<(FilterParams, usize)>,
     filters: PerChannel<Biquad>,
     sample_rate: u32,
 }
@@ -731,7 +731,7 @@ impl Effect for FilterEffect {
         // when a parameter moves rather than every block. The state is not
         // touched: a coefficient change mid-stream should bend the filter, not
         // restart it.
-        if self.applied != Some(params) {
+        if self.applied != Some((params, channels)) {
             for filter in filters.iter_mut() {
                 if params.high_pass {
                     filter.high_pass(params.cutoff_hz, params.resonance, rate);
@@ -739,7 +739,7 @@ impl Effect for FilterEffect {
                     filter.low_pass(params.cutoff_hz, params.resonance, rate);
                 }
             }
-            self.applied = Some(params);
+            self.applied = Some((params, channels));
         }
 
         for frame in buffer.chunks_mut(channels) {
@@ -777,7 +777,7 @@ parameters! {
 /// Three bands: low shelf, peaking mid, high shelf.
 pub struct EqEffect {
     params: EqParams,
-    applied: Option<EqParams>,
+    applied: Option<(EqParams, usize)>,
     bands: PerChannel<[Biquad; 3]>,
     sample_rate: u32,
 }
@@ -811,13 +811,13 @@ impl Effect for EqEffect {
         let params = self.params;
         let bands = self.bands.get(channels);
 
-        if self.applied != Some(params) {
+        if self.applied != Some((params, channels)) {
             for band in bands.iter_mut() {
                 band[0].low_shelf(params.low_freq_hz, params.low_gain_db, rate);
                 band[1].peaking(params.mid_freq_hz, params.mid_q, params.mid_gain_db, rate);
                 band[2].high_shelf(params.high_freq_hz, params.high_gain_db, rate);
             }
-            self.applied = Some(params);
+            self.applied = Some((params, channels));
         }
 
         for frame in buffer.chunks_mut(channels) {
@@ -1100,13 +1100,14 @@ impl Effect for GateEffect {
                 .iter()
                 .fold(0.0_f32, |loudest, sample| loudest.max(sample.abs()));
 
-            if to_db(peak) >= self.params.threshold_db {
+            let over = to_db(peak) >= self.params.threshold_db;
+            if over {
                 self.holding = hold_frames;
             } else {
                 self.holding = self.holding.saturating_sub(1);
             }
 
-            let open = self.holding > 0;
+            let open = over || self.holding > 0;
             let coefficient = if open { attack } else { release };
             self.gain += coefficient * (if open { 1.0 } else { 0.0 } - self.gain);
 
@@ -1267,7 +1268,7 @@ pub struct DelayEffect {
     params: DelayParams,
     lines: PerChannel<DelayLine>,
     dampers: PerChannel<Biquad>,
-    applied_damping: Option<f32>,
+    applied_damping: Option<(f32, usize)>,
     /// The longest delay a line was built for, in frames.
     capacity: usize,
     sample_rate: u32,
@@ -1335,11 +1336,11 @@ impl Effect for DelayEffect {
         }
 
         let dampers = self.dampers.get(channels);
-        if self.applied_damping != Some(params.damping_hz) {
+        if self.applied_damping != Some((params.damping_hz, channels)) {
             for damper in dampers.iter_mut() {
                 damper.low_pass(params.damping_hz, 0.707, rate);
             }
-            self.applied_damping = Some(params.damping_hz);
+            self.applied_damping = Some((params.damping_hz, channels));
         }
 
         let lines = self.lines.get(channels);

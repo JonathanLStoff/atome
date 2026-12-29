@@ -49,11 +49,15 @@ pub(crate) fn load(
     // An AU lives in a registry, not a folder: `path` is its `type:sub:mfr`
     // id (as `scan::Found::id` gives it), or an empty path for the first one.
     let id = path.to_string_lossy();
-    let info = scanner
+    let found = scanner
         .scan()?
         .into_iter()
-        .find(|info| id.is_empty() || info.unique_id == id)
-        .ok_or_else(|| CoreError::PluginNotFound(id.to_string()))?;
+        .find(|info| id.is_empty() || info.unique_id == id);
+    #[cfg(feature = "au3")]
+    if found.is_none() {
+        return super::au3::load(path, channels, sample_rate, max_block);
+    }
+    let info = found.ok_or_else(|| CoreError::PluginNotFound(id.to_string()))?;
 
     Hosted::new(scanner.load(&info)?, channels, sample_rate, max_block)
 }

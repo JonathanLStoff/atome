@@ -77,6 +77,9 @@ impl<S: SampleType> Scheduler<S> {
     /// Fails, refusing the whole batch, while the mixer's command queue is
     /// full; try again once it has drained.
     pub fn schedule(&self, samples: &[S], index: usize, voice: Option<u64>) -> Result<usize, Error> {
+        let Some(end) = index.checked_add(samples.len()) else {
+            return Err(Error::with_message(ErrorKind::InvalidInput, "schedule index is out of range"));
+        };
         let command = MixCommand {
             index,
             samples: samples.to_vec(),
@@ -91,7 +94,7 @@ impl<S: SampleType> Scheduler<S> {
                 Error::with_message(ErrorKind::ResourceExhausted, "mixer command queue is full")
             })?;
 
-        Ok(index + samples.len())
+        Ok(end)
     }
 
     /// Waits up to `timeout` for space in the mixer's command queue, returning
@@ -136,6 +139,9 @@ impl<S: SampleType> Scheduler<S> {
         voice: Option<u64>,
         timeout: Duration,
     ) -> Result<usize, Error> {
+        let Some(end) = index.checked_add(samples.len()) else {
+            return Err(Error::with_message(ErrorKind::InvalidInput, "schedule index is out of range"));
+        };
         let mut command = MixCommand {
             index,
             samples: samples.to_vec(),
@@ -153,7 +159,7 @@ impl<S: SampleType> Scheduler<S> {
                 .unwrap_or_else(PoisonError::into_inner)
                 .try_push(command)
             {
-                Ok(()) => return Ok(index + samples.len()),
+                Ok(()) => return Ok(end),
                 Err(returned) => command = returned,
             }
             if timeout.is_zero() || !self.space.wait(seq, deadline) {
@@ -196,7 +202,7 @@ impl<S: SampleType> Scheduler<S> {
     pub fn set_levels(&self, voice: u64, levels: &[f32], over: Duration) {
         let channels = usize::from(self.channels.max(1));
         let frames = (over.as_secs_f64() * f64::from(self.sample_rate)).round() as usize;
-        self.voices.levels(LevelsChange { voice, levels: levels.to_vec(), samples: frames * channels, channels });
+        self.voices.levels(LevelsChange { voice, levels: levels.to_vec(), samples: frames.saturating_mul(channels), channels });
     }
 
     /// A bus id: voices [`send`](Self::send) to it are summed apart, run
@@ -227,7 +233,7 @@ impl<S: SampleType> Scheduler<S> {
     pub fn set_send(&self, voice: u64, send: u64, map: Vec<(usize, usize, f32)>, gain: f32, over: Duration, follow_pan: bool) {
         let channels = usize::from(self.channels.max(1));
         let frames = (over.as_secs_f64() * f64::from(self.sample_rate)).round() as usize;
-        self.voices.aux_send(SendChange { voice, send, map: Some(map), gain, samples: frames * channels, channels, follow_pan });
+        self.voices.aux_send(SendChange { voice, send, map: Some(map), gain, samples: frames.saturating_mul(channels), channels, follow_pan });
     }
 
     /// Takes aux send `send` off `voice`.
@@ -242,7 +248,7 @@ impl<S: SampleType> Scheduler<S> {
         GainChange {
             voice,
             gain,
-            samples: frames * channels,
+            samples: frames.saturating_mul(channels),
             channels,
             then_cancel,
         }

@@ -135,7 +135,7 @@ impl<S: SampleType> AudioStream<S> for Section<S> {
         let target = self.start.saturating_add(frame);
         let target = self.end.map_or(target, |end| target.min(end));
         self.at = self.stream.seek(target)?;
-        Ok(self.at - self.start)
+        Ok(self.at.saturating_sub(self.start))
     }
 }
 

@@ -421,7 +421,8 @@ fn bundle_binary_path(bundle: &Path) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if bundle.is_dir() {
-            let arch_dir = format!("{}-win", std::env::consts::ARCH);
+            let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { std::env::consts::ARCH };
+            let arch_dir = format!("{arch}-win");
             let mut binary = stem.clone();
             binary.push(".vst3");
             return bundle.join("Contents").join(arch_dir).join(binary);
@@ -477,7 +478,15 @@ impl LoadedModule {
         // atome: the VST3 SDK's Windows module entry, called once after loading, before the factory.
         #[cfg(target_os = "windows")]
         let entered = match unsafe { library.get::<unsafe extern "system" fn() -> bool>(b"InitDll\0") } {
-            Ok(init) => unsafe { init() },
+            Ok(init) => {
+                if !unsafe { init() } {
+                    return Err(Error::LoadFailed {
+                        path: bundle.to_path_buf(),
+                        reason: "InitDll returned false".into(),
+                    });
+                }
+                true
+            }
             Err(_) => false,
         };
         #[cfg(not(target_os = "windows"))]

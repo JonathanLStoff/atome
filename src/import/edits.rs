@@ -11,6 +11,7 @@ const MOST_BOXES: u64 = 1_024;
 /// More than this many frames cut from the front is a trimmed clip, not the
 /// lead-in an encoder writes: the picture beside it starts late by as much.
 const LONGEST_LEAD: u64 = 8_192;
+const LONGEST_SILENCE_SECONDS: u64 = 600;
 
 /// Where one track's sound starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -113,7 +114,7 @@ fn start(source: &mut dyn MediaSource, track: Span, movie_scale: u32) -> Option<
     let media_scale = timescale(source, media)?;
 
     let wide = word(source, list)? >> 24 == 1;
-    let mut silence = 0;
+    let mut silence = 0u64;
     for entry in 0..u64::from(word(source, list + 4)?).min(MOST_BOXES) {
         let (length, from) = if wide {
             let at = list + 8 + entry * 20;
@@ -123,7 +124,9 @@ fn start(source: &mut dyn MediaSource, track: Span, movie_scale: u32) -> Option<
             (u64::from(word(source, at)?), i64::from(word(source, at + 4)? as i32))
         };
         let Ok(from) = u64::try_from(from) else {
-            silence += length;
+            silence = silence
+                .saturating_add(length)
+                .min(u64::from(movie_scale).saturating_mul(LONGEST_SILENCE_SECONDS));
             continue;
         };
         let lead = if from <= LONGEST_LEAD { from } else { 0 };

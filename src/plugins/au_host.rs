@@ -1334,6 +1334,8 @@ impl PluginCore for AuPlugin {
             )
         };
 
+        self.render_ctx = Some(render_ctx);
+        self.host_transport = Some(host_transport);
         let status = unsafe { AudioUnitInitialize(self.instance) };
         if status != 0 {
             return Err(Error::Other(format!(
@@ -1344,8 +1346,6 @@ impl PluginCore for AuPlugin {
         // Refresh the parameter id cache now that initialize has
         // settled the AU's sample-rate-dependent state.
         self.param_ids = unsafe { fetch_parameter_ids(self.instance) };
-        self.render_ctx = Some(render_ctx);
-        self.host_transport = Some(host_transport);
         self.output_buffer_storage = alloc_audio_buffer_list(channels as usize);
         self.input_channels = channels;
         self.output_channels = channels;

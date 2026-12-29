@@ -1061,12 +1061,13 @@ pub(crate) mod symphonia_decoder {
             // well as on the buffer — `codec_params` is what the rest of atome reads to decide an
             // asset's rate, and leaving it at the guess had a 22 050 Hz mono file recorded as
             // 44 100 Hz stereo.
-            if self.params.sample_rate != Some(rate) {
+            let changed = self.buffer.spec().channels().count() != usize::from(channels.max(1));
+            if self.params.sample_rate != Some(rate) || changed {
                 self.params.sample_rate = Some(rate);
                 self.params.channels = Some(Channels::Discrete(channels));
             }
 
-            if self.buffer.capacity() < frames || self.buffer.spec().rate() != rate {
+            if self.buffer.capacity() < frames || self.buffer.spec().rate() != rate || changed {
                 self.buffer = AudioBuffer::new(spec(rate, channels), frames.max(1));
             }
 

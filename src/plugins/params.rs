@@ -309,7 +309,7 @@ impl ParamSpec {
             })?,
         };
 
-        if number < self.min || number > self.max {
+        if !(self.min..=self.max).contains(&number) {
             return Err(ParamError::Range {
                 key: self.name.clone(),
                 value: number,

@@ -898,6 +898,13 @@ mod backend {
             let channels = u64::from(AudioStream::<S>::channels(self).max(1));
             let rate = f64::from(AudioStream::<S>::sample_rate(self).max(1));
             let frame = AudioStream::<S>::total_frames(self).map_or(frame, |total| frame.min(total));
+            if AudioStream::<S>::total_frames(self) == Some(frame) {
+                self.pending.clear();
+                self.taken = 0;
+                self.pending_at = None;
+                self.emitted = frame.saturating_mul(channels);
+                return Ok(frame);
+            }
 
             // Asked for `frame`, a container can still land a packet late (on
             // a block boundary, by rounding): then it is asked again from

@@ -8,6 +8,21 @@ underneath it, so **Done** always holds exactly what is unreleased.
 
 **Done**
 
+- **What a plugin prints no longer ends its helper.** `plugins::remote::host_main` answers on a
+  private copy of standard output and points standard output at standard error
+  (`plugins::remote::take_stdout`, for hosts with their own helper loop).
+- **A plugin helper exits 2 s after its input closes**, even when a plugin has it stuck; a request
+  or reply over 64 MiB is an ordinary error instead of the end of the helper.
+- **AU v3 plugins load by id** through `PluginFormat::Au`, as a scan lists them.
+- **VST3 on Windows ARM looks in `arm64-win`**, and a module whose `InitDll` returns false fails
+  to load.
+- **Seeking to the end of a file is the end**, for FLAC and MP4 too.
+- **The mixer drops non-finite aux-send weights and out-of-range schedule indexes** instead of
+  playing NaN or panicking; `Scheduler::schedule` refuses an index that overflows.
+- **The gate opens with `hold_ms` 0**, filter, EQ and delay damping follow a channel count that
+  grows, and `ParamSpec::check` refuses NaN.
+- **An AAC stream whose channel count changes at the same rate** rebuilds its buffer.
+
 ## Release 0.8.22
 
 - **The output callback wakes the mixer when it has made room** (everywhere but Windows). On a

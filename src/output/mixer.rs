@@ -132,7 +132,7 @@ impl Ramp {
     /// The gain at absolute interleaved index `at`: linear from `from` to `to`
     /// across the ramp, a frame at a time.
     fn at(&self, at: usize) -> f32 {
-        if at >= self.start + self.len {
+        if at >= self.start.saturating_add(self.len) {
             return self.to;
         }
         if at <= self.start {
@@ -145,7 +145,7 @@ impl Ramp {
     }
 
     fn done(&self, cursor: usize) -> bool {
-        cursor >= self.start + self.len
+        cursor >= self.start.saturating_add(self.len)
     }
 }
 
@@ -184,7 +184,7 @@ impl Weights {
         let channels = self.channels.max(1);
         let channel = at % channels;
         let to = Self::level(&self.to, channel);
-        if at >= self.start + self.len {
+        if at >= self.start.saturating_add(self.len) {
             return to;
         }
         let from = Self::level(&self.from, channel);
@@ -204,7 +204,7 @@ impl Weights {
     }
 
     fn unity(&self, cursor: usize) -> bool {
-        cursor >= self.start + self.len && self.to.iter().all(|level| *level == 1.0)
+        cursor >= self.start.saturating_add(self.len) && self.to.iter().all(|level| *level == 1.0)
     }
 }
 
@@ -552,10 +552,15 @@ impl<S: SampleType> Mixer<S> {
         let cursor = self.cursor;
         let (sends, seen) = self.aux.entry(change.voice).or_insert_with(|| (Vec::new(), cursor));
         *seen = cursor;
-        let Some(map) = change.map else {
+        let Some(mut map) = change.map else {
             sends.retain(|aux| aux.send != change.send);
             return;
         };
+        for (_, _, weight) in &mut map {
+            if !weight.is_finite() {
+                *weight = 0.0;
+            }
+        }
         let from = sends.iter().find(|aux| aux.send == change.send).map_or(0.0, |aux| aux.ramp.at(cursor));
         let to = if change.gain.is_finite() { change.gain.max(0.0) } else { 0.0 };
         let ramp = Ramp { from, to, start: cursor, len: change.samples, channels: change.channels, then_cancel: false, seen: cursor };
@@ -588,11 +593,10 @@ impl<S: SampleType> Mixer<S> {
         self.late += skip;
 
         let start = (index + skip) - self.cursor;
-        let end = start + (samples.len() - skip);
-        if end > MAX_SCHEDULE_AHEAD {
+        let Some(end) = start.checked_add(samples.len() - skip).filter(|end| *end <= MAX_SCHEDULE_AHEAD) else {
             self.dropped += samples.len() - skip;
             return;
-        }
+        };
         if self.mix.len() < end {
             self.mix.resize(end, S::SILENCE);
         }
