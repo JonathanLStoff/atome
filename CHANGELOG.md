@@ -8,6 +8,15 @@ underneath it, so **Done** always holds exactly what is unreleased.
 
 **Done**
 
+## Release 0.8.26
+
+- **An effect's parameter can be moved on the audio thread.** `Effect::set_number` sets one by
+  its place in the schema and does not allocate. `Effect::set` looks up a name in a schema it
+  builds for the purpose, so automation could not use it.
+- **The built-in effects stop allocating after their first block.** The delay built its schema
+  for every block. The delay, chorus, flanger and reverb gave their memory back on `reset`, and
+  the reverb was rebuilt when `quality` crossed 0.5. They sound the same.
+
 ## Release 0.8.25
 
 - **VST3 hosting compiles on ARM Linux and ARM Android**, where a C `char` has no sign.

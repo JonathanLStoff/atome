@@ -80,7 +80,7 @@
 use std::f32::consts::{PI, TAU};
 
 use super::internal::InternalPlugin;
-use super::params::{ParamError, ParamSpec, Params, Value};
+use super::params::{ParamError, ParamKind, ParamSpec, Params, Value};
 use super::Plugin;
 
 // -----------------------------------------------------------------------------
@@ -109,6 +109,25 @@ pub trait Effect: Send + Sync + 'static {
     /// [`ParamError::Type`] or [`ParamError::Range`] for a value it will not
     /// take.
     fn set(&mut self, key: &str, value: &Value) -> Result<(), ParamError>;
+
+    /// Sets one parameter by its place in [`schema`](Self::schema), for automation.
+    ///
+    /// The built-in effects do this without allocating, so it can be called between
+    /// blocks on the audio thread, where [`set`](Self::set) cannot: that one looks the
+    /// name up and explains what was wrong. A toggle is on for anything but zero.
+    ///
+    /// Returns `false`, and changes nothing, for a place there is no parameter at or a
+    /// value outside its range. The default goes through [`set`](Self::set).
+    fn set_number(&mut self, index: usize, value: f32) -> bool {
+        let Some(spec) = self.schema().into_iter().nth(index) else {
+            return false;
+        };
+        let value = match spec.kind {
+            ParamKind::Toggle => Value::Bool(value != 0.0),
+            ParamKind::Number => Value::from_f32(value),
+        };
+        self.set(&spec.name, &value).is_ok()
+    }
 
     /// Reads one parameter back. `None` if there is no such parameter.
     fn get(&self, key: &str) -> Option<Value>;
@@ -244,6 +263,34 @@ macro_rules! parameters {
                 Ok(())
             }
 
+            /// Sets one parameter by its place in [`schema`](Self::schema), without
+            /// allocating. `false` if there is none there or it will not take the value.
+            pub fn set_number(&mut self, index: usize, value: f32) -> bool {
+                if !value.is_finite() {
+                    return false;
+                }
+                let mut place = 0;
+                $(
+                    if index == place {
+                        let is_inside = ($min..=$max).contains(&value);
+                        if is_inside {
+                            self.$field = value;
+                        }
+                        return is_inside;
+                    }
+                    place += 1;
+                )*
+                $(
+                    if index == place {
+                        self.$flag = value != 0.0;
+                        return true;
+                    }
+                    place += 1;
+                )*
+                let _ = place;
+                false
+            }
+
             /// Reads one parameter back.
             pub fn get(&self, key: &str) -> Option<Value> {
                 match key {
@@ -271,6 +318,10 @@ macro_rules! effect_common {
 
         fn set(&mut self, key: &str, value: &Value) -> Result<(), ParamError> {
             self.params.set(key, value)
+        }
+
+        fn set_number(&mut self, index: usize, value: f32) -> bool {
+            self.params.set_number(index, value)
         }
 
         fn get(&self, key: &str) -> Option<Value> {
@@ -491,6 +542,11 @@ impl DelayLine {
         self.buffer[first] * (1.0 - fraction) + self.buffer[second] * fraction
     }
 
+    /// Forgets the sound and keeps the memory, so a reset never allocates.
+    fn silence(&mut self) {
+        self.buffer.fill(0.0);
+        self.write = 0;
+    }
 }
 
 /// Converts decibels to a linear multiplier.
@@ -1249,10 +1305,13 @@ impl Effect for TremoloEffect {
 //  Delay
 // -----------------------------------------------------------------------------
 
+/// The longest [`delay`] there is, which its lines are built for.
+const MAX_DELAY_MS: f32 = 2000.0;
+
 parameters! {
     /// [`delay`]'s parameters.
     DelayParams {
-        time_ms: 250.0, 1.0, 2000.0, "ms", "how far back the echo comes from";
+        time_ms: 250.0, 1.0, MAX_DELAY_MS, "ms", "how far back the echo comes from";
         feedback: 0.35, 0.0, 0.95, "", "how much of the echo is fed back in";
         mix: 0.3, 0.0, 1.0, "", "0 is dry, 1 is echo only";
         damping_hz: 8000.0, 200.0, 20000.0, "Hz", "each repeat is filtered above this";
@@ -1296,13 +1355,7 @@ impl DelayEffect {
     /// `time_ms` never has to reallocate — which would otherwise mean an
     /// allocation on the audio thread every time the delay was turned up.
     fn line_frames(&self) -> usize {
-        let max_ms = DelayParams::schema()
-            .into_iter()
-            .find(|spec| spec.name == "time_ms")
-            .map(|spec| spec.max as f32)
-            .unwrap_or(2000.0);
-
-        (max_ms * 0.001 * self.sample_rate as f32).ceil() as usize
+        (MAX_DELAY_MS * 0.001 * self.sample_rate as f32).ceil() as usize
     }
 }
 
@@ -1356,7 +1409,7 @@ impl Effect for DelayEffect {
     }
 
     fn reset(&mut self) {
-        self.lines.clear();
+        self.lines.slots.iter_mut().for_each(DelayLine::silence);
         self.dampers.clear();
         self.applied_damping = None;
     }
@@ -1461,7 +1514,7 @@ impl Effect for ChorusEffect {
     }
 
     fn reset(&mut self) {
-        self.lines.clear();
+        self.lines.slots.iter_mut().for_each(DelayLine::silence);
         self.phase = 0.0;
     }
 }
@@ -1559,7 +1612,7 @@ impl Effect for FlangerEffect {
     }
 
     fn reset(&mut self) {
-        self.lines.clear();
+        self.lines.slots.iter_mut().for_each(DelayLine::silence);
         self.phase = 0.0;
     }
 }
@@ -1599,8 +1652,20 @@ pub struct ReverbEffect {
 struct ReverbChannel {
     combs: Vec<Comb>,
     allpasses: Vec<AllPass>,
-    /// Built light (`quality` under 0.5): rebuilt when that changes.
+    /// Runs light (`quality` under 0.5): starts from silence when that changes.
     light: bool,
+}
+
+impl ReverbChannel {
+    fn silence(&mut self) {
+        for comb in &mut self.combs {
+            comb.line.silence();
+            comb.filtered = 0.0;
+        }
+        for allpass in &mut self.allpasses {
+            allpass.line.silence();
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1643,7 +1708,7 @@ impl ReverbEffect {
     ///
     /// Free of `self` so it can be called while the channel slots are borrowed
     /// mutably, which is where it is needed.
-    fn build_channel(sample_rate: u32, channel: usize, light: bool) -> ReverbChannel {
+    fn build_channel(sample_rate: u32, channel: usize) -> ReverbChannel {
         let scale = sample_rate as f32 / 44_100.0;
         let offset = channel * STEREO_SPREAD;
 
@@ -1651,13 +1716,10 @@ impl ReverbEffect {
             (((base + offset) as f32) * scale).round().max(1.0) as usize
         };
 
-        // Light keeps every other comb, spread across the lengths, and the
-        // first two all-passes.
-        let combs = COMB_LENGTHS.iter().step_by(if light { 2 } else { 1 });
-        let allpasses = &ALLPASS_LENGTHS[..if light { 2 } else { ALLPASS_LENGTHS.len() }];
         ReverbChannel {
-            light,
-            combs: combs
+            light: false,
+            combs: COMB_LENGTHS
+                .iter()
                 .map(|base| {
                     let length = sized(*base);
                     Comb {
@@ -1667,7 +1729,7 @@ impl ReverbEffect {
                     }
                 })
                 .collect(),
-            allpasses: allpasses
+            allpasses: ALLPASS_LENGTHS
                 .iter()
                 .map(|base| {
                     let length = sized(*base);
@@ -1699,15 +1761,24 @@ impl Effect for ReverbEffect {
         let damping = params.damping * 0.4;
         let pre_delay_frames = params.pre_delay_ms * 0.001 * rate;
 
+        // Light runs every other comb, spread across the lengths, and the first
+        // two all-passes. The rest stay built, so changing over never allocates.
+        let light = params.quality < 0.5;
+        let comb_step = if light { 2 } else { 1 };
+        let allpass_count = if light { 2 } else { ALLPASS_LENGTHS.len() };
+
         // Built here rather than in `new` because the channel count is not
         // known until now.
         {
             let sample_rate = self.sample_rate;
             let slots = self.channels.get(channel_count);
-            let light = params.quality < 0.5;
             for (channel, slot) in slots.iter_mut().enumerate() {
-                if slot.combs.is_empty() || slot.light != light {
-                    *slot = Self::build_channel(sample_rate, channel, light);
+                if slot.combs.is_empty() {
+                    *slot = Self::build_channel(sample_rate, channel);
+                }
+                if slot.light != light {
+                    slot.silence();
+                    slot.light = light;
                 }
             }
         }
@@ -1735,9 +1806,9 @@ impl Effect for ReverbEffect {
 
                 // Combs in parallel, summed; fewer of them (light) each take
                 // more input, so the tail is as loud.
-                let send = 0.015 * COMB_LENGTHS.len() as f32 / state.combs.len().max(1) as f32;
+                let send = 0.015 * comb_step as f32;
                 let mut tail = 0.0;
-                for comb in state.combs.iter_mut() {
+                for comb in state.combs.iter_mut().step_by(comb_step) {
                     let delayed = comb.line.read(comb.length as f32);
                     // One-pole low-pass in the feedback path: each time round
                     // the loop the high end loses a little more.
@@ -1747,7 +1818,7 @@ impl Effect for ReverbEffect {
                 }
 
                 // All-passes in series.
-                for allpass in state.allpasses.iter_mut() {
+                for allpass in state.allpasses.iter_mut().take(allpass_count) {
                     let delayed = allpass.line.read(allpass.length as f32);
                     allpass.line.push(tail + delayed * 0.5);
                     tail = delayed - tail;
@@ -1767,8 +1838,8 @@ impl Effect for ReverbEffect {
     }
 
     fn reset(&mut self) {
-        self.channels.clear();
-        self.pre_delay.clear();
+        self.channels.slots.iter_mut().for_each(ReverbChannel::silence);
+        self.pre_delay.slots.iter_mut().for_each(DelayLine::silence);
     }
 }
 
