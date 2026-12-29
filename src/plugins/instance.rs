@@ -29,6 +29,10 @@ use super::WindowHandle;
 
 #[cfg(feature = "clap")]
 pub use super::clap_instance::{folders as clap_folders, list as list_clap, open as open_clap};
+#[cfg(feature = "lv2")]
+pub use super::lv2_files::{folders as lv2_folders, list as list_lv2};
+#[cfg(feature = "lv2")]
+pub use super::lv2_instance::open as open_lv2;
 #[cfg(feature = "vst3")]
 pub use super::vst3_host::default_vst3_paths as vst3_folders;
 #[cfg(feature = "vst3")]
@@ -281,7 +285,7 @@ pub trait Processor: Send {
     fn send(&mut self, frame: usize, event: Event<'_>) -> bool;
 
     /// Moves a parameter at a frame of the next block. A VST3 plugin moves the value in a straight
-    /// line between two points, and a CLAP plugin jumps. Returns `false` if there are too many.
+    /// line between two points, and the others jump. Returns `false` if there are too many.
     fn set_value(&mut self, frame: usize, id: u32, value: f64) -> bool;
 
     /// Runs one block.
@@ -310,12 +314,14 @@ pub(super) fn prepare_thread() {
 }
 
 /// Values on their way from the main thread to the audio thread.
+#[cfg_attr(not(any(feature = "clap", feature = "vst3")), allow(dead_code))]
 pub(super) struct Edits {
     queue: Queue<(u32, f64)>,
     /// Those that did not fit yet.
     waiting: Mutex<Vec<(u32, f64)>>,
 }
 
+#[cfg_attr(not(any(feature = "clap", feature = "vst3")), allow(dead_code))]
 impl Edits {
     pub(super) fn new(size: usize) -> Self {
         Self { queue: atomic_queue::bounded(size), waiting: Mutex::default() }
@@ -355,6 +361,7 @@ impl Edits {
 }
 
 /// The channels of one bus, one after the other, and the pointers that a plugin reads.
+#[cfg_attr(not(any(feature = "clap", feature = "vst3")), allow(dead_code))]
 pub(super) struct Bus {
     samples: Vec<f32>,
     pointers: Vec<*mut f32>,
@@ -363,6 +370,7 @@ pub(super) struct Bus {
     stride: usize,
 }
 
+#[cfg_attr(not(any(feature = "clap", feature = "vst3")), allow(dead_code))]
 impl Bus {
     pub(super) fn new(order: &[usize], frames: usize) -> Self {
         let pointers = vec![std::ptr::null_mut(); order.len()];

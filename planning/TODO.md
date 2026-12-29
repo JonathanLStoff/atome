@@ -450,8 +450,6 @@ first block is still open.
       the current error
 - [ ] VST2 hosting — no backend crate exists and the SDK licence is unresolved;
       `PluginFormat::Vst` refuses on every build until both change
-- [ ] CLAP hosting — modern, permissively licensed, no SDK obligations
-- [ ] LV2 hosting (Linux reach)
 - [ ] Plugin state save/restore and preset switching
 - [ ] Parameter enumeration, automation, and host↔plugin notification
 - [ ] Latency reporting from plugins into the graph's compensation. Internal

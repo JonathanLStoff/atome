@@ -8,6 +8,12 @@ underneath it, so **Done** always holds exactly what is unreleased.
 
 **Done**
 
+## Release 0.8.24
+
+- **LV2 plugins** (feature `lv2`), through the same two halves as VST3 and CLAP, on Windows, macOS
+  and Linux. Looking for plugins reads only their text files, so no code of a plugin runs. Notes,
+  automation at exact frames, the transport, background work, states and editors all work.
+
 ## Release 0.8.23
 
 - **Plugins for hosts that drive them themselves** (`plugins::instance`), beside the effect

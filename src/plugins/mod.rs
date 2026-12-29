@@ -12,7 +12,7 @@
 //!
 //! These run effects in a chain. For a host that needs notes, sidechains, any speaker layout,
 //! automation at exact frames and the transport, see `plugins::instance`, which opens VST 3 with
-//! `vst3` and CLAP with `clap`.
+//! `vst3`, CLAP with `clap` and LV2 with `lv2`.
 //!
 //! ```toml
 //! atome = { version = "0.8.0", features = ["vst3", "au3"] }
@@ -105,8 +105,12 @@ pub mod vst3;
 // `truce-rack-vst3`, carried in-tree with its fixes; see its header.
 #[cfg(feature = "vst3")]
 pub(crate) mod vst3_host;
-#[cfg(any(feature = "clap", feature = "vst3"))]
+#[cfg(any(feature = "clap", feature = "lv2", feature = "vst3"))]
 pub mod instance;
+#[cfg(feature = "lv2")]
+mod lv2_files;
+#[cfg(feature = "lv2")]
+mod lv2_instance;
 #[cfg(feature = "clap")]
 mod clap_instance;
 #[cfg(feature = "vst3")]
@@ -127,6 +131,7 @@ pub use params::{ParamError, ParamKind, ParamSpec, Params, Value};
 /// A hosted plugin's own window, and the native parent it opens in.
 #[cfg(any(
     feature = "clap",
+    feature = "lv2",
     feature = "vst3",
     all(any(feature = "au", feature = "au3"), target_vendor = "apple")
 ))]
